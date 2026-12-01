@@ -1,7 +1,39 @@
+{%- comment -%}
+  Which bundle to show:
+  1. The product's Smart Bundle ID metafield (default custom.smart_bundle_id,
+     single line text), so one product template works for every bundle product.
+  2. Otherwise the "Bundle ID" block setting (the old per-template way).
+{%- endcomment -%}
+{%- liquid
+  assign sb_namespace = block.settings.metafield_namespace | strip | default: 'custom'
+  assign sb_key = block.settings.metafield_key | strip | default: 'smart_bundle_id'
+
+  assign sb_bundle_id = ''
+  assign sb_source = 'setting'
+  if product
+    assign sb_bundle_id = product.metafields[sb_namespace][sb_key].value | strip
+    if sb_bundle_id != blank
+      assign sb_source = 'metafield'
+    endif
+  endif
+  if sb_bundle_id == blank
+    assign sb_bundle_id = block.settings.bundle_id | strip
+  endif
+-%}
+
 <div
   class="smart-bundle-block a"
-  data-bundle-id="{{ block.settings.bundle_id | escape }}"
+  data-bundle-id="{{ sb_bundle_id | escape }}"
+  data-bundle-source="{{ sb_source }}"
+  {{ block.shopify_attributes }}
 >
+  {%- if sb_bundle_id == blank and request.design_mode -%}
+    <p class="sb-editor-hint">
+      No Smart Bundle ID found. Set the product's
+      <code>{{ sb_namespace }}.{{ sb_key }}</code> metafield, or paste a Bundle ID
+      into this block's settings.
+    </p>
+  {%- endif -%}
   <div class="sb-loading">Loading bundle…</div>
   <div class="sb-output"></div>
 </div>
@@ -64,6 +96,7 @@
                   items: state.itemsWithProducts,
                   sharedOptions: state.sharedOptions,
                   perItemOptions: state.perItemOptions,
+                  unresolvedCount: state.unresolvedCount || 0,
                 };
 
                 outputEl.innerHTML = renderBundleHtml(
@@ -272,6 +305,7 @@
           itemsWithProducts: [],
           sharedOptions: [],
           perItemOptions: {},
+          unresolvedCount: (items || []).length,
         });
       }
 
@@ -298,10 +332,14 @@
 
       return Promise.all(productPromises).then(function (results) {
         var itemsWithProducts = [];
+        var unresolvedCount = (items || []).length - resolvable.length;
         var computeInput = [];
 
         results.forEach(function (res) {
-          if (!res || !res.product) return;
+          if (!res || !res.product) {
+            unresolvedCount += 1;
+            return;
+          }
 
           var itemWithProduct = Object.assign({}, res.item, {
             handle: res.handle,
@@ -320,6 +358,7 @@
           itemsWithProducts: itemsWithProducts,
           sharedOptions: bundleOptions.sharedOptions,
           perItemOptions: bundleOptions.perProductOptions,
+          unresolvedCount: unresolvedCount,
         };
       });
     }
@@ -812,6 +851,14 @@
         return;
       }
 
+      // Never add a partial bundle: if any product failed to load, stop.
+      if (state.unresolvedCount > 0) {
+        alert(
+          "Sorry, part of this bundle is currently unavailable, so it can't be added to your cart."
+        );
+        return;
+      }
+
       var sharedSelections = getSelectedSharedOptions(outputEl);
       var lineItems = [];
 
@@ -821,10 +868,13 @@
         var handle = productIdToHandle(item.productId);
         if (!handle || !item.product) {
           console.warn(
-            "[Smart Bundles] Skipping item with unresolved product",
+            "[Smart Bundles] Bundle has an unresolved product",
             item
           );
-          continue;
+          alert(
+            "Sorry, part of this bundle is currently unavailable, so it can't be added to your cart."
+          );
+          return;
         }
 
         var perItemSelections = getSelectedItemOptions(outputEl, item.id);
@@ -899,6 +949,13 @@
 </script>
 
 <style>
+  .smart-bundle-block .sb-editor-hint {
+    padding: 0.75rem 1rem;
+    border: 1px dashed #c9cccf;
+    color: #6d7175;
+    font-size: 0.9rem;
+  }
+
   .smart-bundle-block .sb-bundle {
     border: 1px solid #e1e3e5;
     padding: 1.5rem;
@@ -966,7 +1023,20 @@
       "type": "text",
       "id": "bundle_id",
       "label": "Bundle ID",
-      "info": "Paste the Bundle ID from the Smart Bundles app."
+      "info": "Fallback only. Used when the product has no Smart Bundle ID metafield."
+    },
+    {
+      "type": "text",
+      "id": "metafield_namespace",
+      "label": "Metafield namespace",
+      "default": "custom"
+    },
+    {
+      "type": "text",
+      "id": "metafield_key",
+      "label": "Metafield key",
+      "default": "smart_bundle_id",
+      "info": "Product metafield (single line text) holding the Bundle ID from the Smart Bundles app."
     }
   ]
 }
