@@ -25,6 +25,12 @@
   class="smart-bundle-block a"
   data-bundle-id="{{ sb_bundle_id | escape }}"
   data-bundle-source="{{ sb_source }}"
+  data-show-title="{{ block.settings.show_title }}"
+  data-redirect-to-cart="{{ block.settings.redirect_to_cart }}"
+  data-button-label="{{ block.settings.button_label | default: 'Add bundle to basket' | escape }}"
+  data-cart-url="{{ routes.cart_url }}"
+  data-cart-add-url="{{ routes.cart_add_url }}.js"
+  data-root-url="{{ routes.root_url }}"
   {{ block.shopify_attributes }}
 >
   {%- if sb_bundle_id == blank and request.design_mode -%}
@@ -42,7 +48,7 @@
   (function () {
         // ---- DEBUG TOGGLE ----
     // Set this to false to silence all logs
-    var SB_DEBUG = true;
+    var SB_DEBUG = false;
     function sbLog() {
       if (!SB_DEBUG) return;
       var args = Array.prototype.slice.call(arguments);
@@ -71,7 +77,7 @@
 
         fetch(url)
           .then(function (r) {
-            console.log("[Smart Bundles] Proxy status:", r.status);
+            sbLog("Proxy status:", r.status);
             if (!r.ok) {
               throw new Error("Proxy request failed with status " + r.status);
             }
@@ -87,7 +93,10 @@
 
             var title = data.title || "";
             var description = data.description || "";
-            var items = Array.isArray(data.items) ? data.items : [];
+            var items = Array.isArray(data.items) ? data.items.slice() : [];
+            items.sort(function (a, b) {
+              return (a.sortOrder || 0) - (b.sortOrder || 0);
+            });
 
             buildClientBundleState(items)
               .then(function (state) {
@@ -100,6 +109,7 @@
                 };
 
                 outputEl.innerHTML = renderBundleHtml(
+                  block,
                   title,
                   description,
                   block._sbState.items,
@@ -134,33 +144,22 @@
 
     // ---------- client-side options logic (mirror of computeBundleOptions) ----------
 
+    // Unique, trimmed values in the product's own order.
     function normalizeValues(values) {
-      if (!values) return [];
-      var cleaned = values
-        .map(function (v) {
-          return String(v || "").trim();
-        })
-        .filter(function (v) {
-          return v.length > 0;
-        });
-
-      var map = {};
-      cleaned.forEach(function (v) {
-        map[v] = true;
+      var seen = {};
+      var out = [];
+      (values || []).forEach(function (v) {
+        var s = String(v || "").trim();
+        if (!s || seen[s]) return;
+        seen[s] = true;
+        out.push(s);
       });
-      return Object.keys(map).sort(function (a, b) {
-        return a.localeCompare(b, undefined, { sensitivity: "base" });
-      });
+      return out;
     }
 
-    function buildOptionKey(option) {
-      return (
-        String(option.name || "").trim() +
-        "::" +
-        (option.values || []).join("|")
-      );
-    }
-
+    // An option name that appears on two or more products (e.g. "Finish") gets
+    // one shared dropdown for the whole bundle, offering only the values every
+    // one of those products has. Everything else stays per item.
     function computeBundleOptionsClient(products) {
       var result = {
         sharedOptions: [],
@@ -169,9 +168,9 @@
 
       if (!products || !products.length) return result;
 
-      var numProducts = products.length;
-      var perProductNormalized = {};
-      var optionKeyCounts = {};
+      var perProduct = {};
+      var byName = {}; // lower-cased name -> { name, productIds, values }
+      var nameOrder = [];
 
       products.forEach(function (product) {
         var normalizedOptions = (product.options || [])
@@ -185,43 +184,38 @@
             };
           });
 
-        perProductNormalized[product.id] = normalizedOptions;
+        perProduct[product.id] = normalizedOptions;
 
-        var seenKeys = {};
         normalizedOptions.forEach(function (opt) {
-          var key = buildOptionKey(opt);
-          if (seenKeys[key]) return;
-          seenKeys[key] = true;
-          optionKeyCounts[key] = (optionKeyCounts[key] || 0) + 1;
-        });
-      });
-
-      var sharedKeys = {};
-      if (numProducts > 1) {
-        Object.keys(optionKeyCounts).forEach(function (key) {
-          if (optionKeyCounts[key] === numProducts) {
-            sharedKeys[key] = true;
+          var key = opt.name.toLowerCase();
+          if (!byName[key]) {
+            byName[key] = { name: opt.name, productIds: [], values: null };
+            nameOrder.push(key);
           }
-        });
-      }
-
-      var keyToOption = {};
-      Object.keys(perProductNormalized).forEach(function (productId) {
-        perProductNormalized[productId].forEach(function (opt) {
-          var key = buildOptionKey(opt);
-          if (!keyToOption[key]) keyToOption[key] = opt;
+          var entry = byName[key];
+          if (entry.productIds.indexOf(product.id) !== -1) return;
+          entry.productIds.push(product.id);
+          entry.values = entry.values === null
+            ? opt.values.slice()
+            : entry.values.filter(function (v) {
+                return opt.values.indexOf(v) !== -1;
+              });
         });
       });
 
-      result.sharedOptions = Object.keys(sharedKeys).map(function (key) {
-        return keyToOption[key];
+      var sharedNames = {};
+      nameOrder.forEach(function (key) {
+        var entry = byName[key];
+        if (entry.productIds.length > 1 && entry.values && entry.values.length) {
+          sharedNames[key] = true;
+          result.sharedOptions.push({ name: entry.name, values: entry.values });
+        }
       });
 
-      Object.keys(perProductNormalized).forEach(function (productId) {
-        result.perProductOptions[productId] =
-          perProductNormalized[productId].filter(function (opt) {
-            return !sharedKeys[buildOptionKey(opt)];
-          });
+      Object.keys(perProduct).forEach(function (productId) {
+        result.perProductOptions[productId] = perProduct[productId].filter(function (opt) {
+          return !sharedNames[opt.name.toLowerCase()];
+        });
       });
 
       return result;
@@ -242,6 +236,15 @@
       var variants = Array.isArray(productJson.variants)
         ? productJson.variants
         : [];
+
+      // Single-variant products ("Default Title") need no choices.
+      if (variants.length <= 1) {
+        return {
+          id: itemId,
+          title: productJson.title || "",
+          options: [],
+        };
+      }
 
       productJson.options.forEach(function (optionDef, idx) {
         var optionName = "";
@@ -363,160 +366,173 @@
       });
     }
 
-    function renderBundleHtml(
-      title,
-      description,
-      items,
-      sharedOptions,
-      perItemOptions
-    ) {
+    // ---------- rendering ----------
+
+    var sbFieldCounter = 0;
+
+    function itemTitle(item, index) {
+      return (
+        item.displayLabel ||
+        (item.product && item.product.title) ||
+        "Item " + (index + 1)
+      );
+    }
+
+    function itemUrl(item) {
+      var root = "/";
+      return item.handle ? root + "products/" + item.handle : "#";
+    }
+
+    function itemImageUrl(item, width) {
+      var p = item.product || {};
+      var src = p.featured_image || (Array.isArray(p.images) && p.images[0]) || "";
+      if (src && typeof src === "object") src = src.src || "";
+      if (!src) return "";
+      if (src.indexOf("//") === 0) src = "https:" + src;
+      return src + (src.indexOf("?") >= 0 ? "&" : "?") + "width=" + width;
+    }
+
+    function thumbHtml(item, index) {
+      var src = itemImageUrl(item, 200);
+      return (
+        '<a class="sb-thumb" href="' + escapeHtml(itemUrl(item)) + '" target="_blank" rel="noopener" tabindex="-1" aria-hidden="true">' +
+        (src
+          ? '<img src="' + escapeHtml(src) + '" alt="" loading="lazy" width="100" height="100">'
+          : "") +
+        "</a>"
+      );
+    }
+
+    function selectFieldHtml(opt, scope, itemId) {
+      sbFieldCounter += 1;
+      var id = "sb-field-" + sbFieldCounter;
+      var name = String(opt.name || "");
+      var valuesHtml = (opt.values || [])
+        .map(function (val) {
+          return '<option value="' + escapeHtml(val) + '">' + escapeHtml(val) + "</option>";
+        })
+        .join("");
+      return (
+        '<div class="sb-field">' +
+        '<label class="sb-field-label" for="' + id + '">' + escapeHtml(name) + "</label>" +
+        '<div class="sb-select">' +
+        '<select id="' + id + '" class="sb-option-select" data-scope="' + scope + '"' +
+        (itemId ? ' data-item-id="' + escapeHtml(itemId) + '"' : "") +
+        ' data-option-name="' + escapeHtml(name) + '">' +
+        valuesHtml +
+        "</select>" +
+        "</div>" +
+        "</div>"
+      );
+    }
+
+    function priceSlot(item) {
+      return (
+        '<div class="sb-row-price" data-item-price-for="' +
+        escapeHtml(String(item.id || "")) +
+        '">–</div>'
+      );
+    }
+
+    function renderBundleHtml(block, title, description, items, sharedOptions, perItemOptions) {
       sharedOptions = sharedOptions || [];
       perItemOptions = perItemOptions || {};
+      var showTitle = block.dataset.showTitle !== "false";
+      var buttonLabel = block.dataset.buttonLabel || "Add bundle to basket";
+      var step = 0;
+      var html = '<div class="sb-bundle">';
 
-      return `
-        <div class="sb-bundle">
-          <div class="sb-bundle-header">
-            <h2 class="sb-bundle-title">${escapeHtml(title)}</h2>
-            ${
-              description
-                ? `<p class="sb-bundle-description">${escapeHtml(
-                    description
-                  )}</p>`
-                : ""
-            }
-          </div>
+      if (showTitle && (title || description)) {
+        html +=
+          '<div class="sb-bundle-header">' +
+          (title ? '<h2 class="sb-bundle-title">' + escapeHtml(title) + "</h2>" : "") +
+          (description ? '<p class="sb-bundle-description">' + escapeHtml(description) + "</p>" : "") +
+          "</div>";
+      }
 
-          ${
-            sharedOptions.length
-              ? `
-          <div class="sb-shared-options">
-            <h3 class="sb-options-heading">Bundle options (shared)</h3>
-            <div class="sb-options-group">
-              ${sharedOptions
-                .map(function (opt) {
-                  var valuesHtml = (opt.values || [])
-                    .map(function (val) {
-                      return `<option value="${escapeHtml(
-                        val
-                      )}">${escapeHtml(val)}</option>`;
-                    })
-                    .join("");
-                  return `
-      <div class="sb-option sb-option--shared">
-        <label class="sb-option-label">${escapeHtml(
-          String(opt.name || "")
-        )}</label>
-        <select
-          class="sb-option-select"
-          data-scope="shared"
-          data-option-name="${escapeHtml(String(opt.name || ""))}"
-        >
-          ${valuesHtml}
-        </select>
-      </div>
-    `;
-                })
-                .join("")}
-            </div>
-          </div>
-          `
-              : ""
-          }
+      // Everything in the bundle
+      html += '<ul class="sb-card sb-summary" aria-label="Included in this bundle">';
+      items.forEach(function (item, index) {
+        html +=
+          '<li class="sb-row">' +
+          thumbHtml(item, index) +
+          '<div class="sb-row-body"><a class="sb-row-title" href="' + escapeHtml(itemUrl(item)) + '" target="_blank" rel="noopener">' +
+          escapeHtml(itemTitle(item, index)) +
+          "</a></div>" +
+          priceSlot(item) +
+          "</li>";
+      });
+      html += "</ul>";
 
-          <div class="sb-items">
-            ${items
-              .map(function (item, index) {
-                var label =
-                  item.displayLabel ||
-                  item.productId ||
-                  "Item " + (index + 1);
-                var itemOpts = perItemOptions[item.id] || [];
-                var itemOptionsHtml =
-                  itemOpts.length === 0
-                    ? `<em>No additional options for this item.</em>`
-                    : itemOpts
-                        .map(function (opt) {
-                          var valuesHtml = (opt.values || [])
-                            .map(function (val) {
-                              return `<option value="${escapeHtml(
-                                val
-                              )}">${escapeHtml(val)}</option>`;
-                            })
-                            .join("");
-                          return `
-                            <div class="sb-option sb-option--item">
-                              <label class="sb-option-label">${escapeHtml(
-                                opt.name
-                              )}</label>
-                              <select
-                                class="sb-option-select"
-                                data-scope="per-item"
-                                data-item-id="${escapeHtml(item.id)}"
-                                data-option-name="${escapeHtml(opt.name)}"
-                              >
-                                ${valuesHtml}
-                              </select>
-                            </div>
-                          `;
-                        })
-                        .join("");
+      // Step: options shared by the whole bundle
+      if (sharedOptions.length) {
+        step += 1;
+        html +=
+          '<div class="sb-step">' +
+          '<h3 class="sb-step-title">Step ' + step + "</h3>" +
+          '<div class="sb-card sb-card--padded">' +
+          '<p class="sb-card-intro">Choose for the whole bundle</p>' +
+          sharedOptions.map(function (opt) { return selectFieldHtml(opt, "shared", null); }).join("") +
+          "</div></div>";
+      }
 
-                return `
-                  <div class="sb-item" data-item-id="${escapeHtml(
-                    String(item.id || "")
-                  )}">
-                    <div class="sb-item-header">
-                      <div class="sb-item-label">${escapeHtml(label)}</div>
-                      <div class="sb-item-price" data-item-price-for="${escapeHtml(
-                        String(item.id || "")
-                      )}">
-                        <!-- price filled by JS -->
-                      </div>
-                    </div>
-                    <div class="sb-item-meta">
-                      <span class="sb-item-id">Product ID: ${escapeHtml(
-                        item.productId
-                      )}</span>
-                    </div>
-                    <div class="sb-item-options">
-                      ${itemOptionsHtml}
-                    </div>
-                  </div>
-                `;
-              })
-              .join("")}
-          </div>
+      // Step: options for individual items
+      var itemsWithOptions = items.filter(function (item) {
+        return (perItemOptions[item.id] || []).length > 0;
+      });
+      if (itemsWithOptions.length) {
+        step += 1;
+        html +=
+          '<div class="sb-step">' +
+          '<h3 class="sb-step-title">Step ' + step + "</h3>" +
+          '<ul class="sb-card">';
+        itemsWithOptions.forEach(function (item) {
+          var index = items.indexOf(item);
+          html +=
+            '<li class="sb-row sb-row--options">' +
+            thumbHtml(item, index) +
+            '<div class="sb-row-body">' +
+            '<a class="sb-row-title" href="' + escapeHtml(itemUrl(item)) + '" target="_blank" rel="noopener">' +
+            escapeHtml(itemTitle(item, index)) +
+            "</a>" +
+            (perItemOptions[item.id] || [])
+              .map(function (opt) { return selectFieldHtml(opt, "per-item", String(item.id)); })
+              .join("") +
+            "</div>" +
+            priceSlot(item) +
+            "</li>";
+        });
+        html += "</ul></div>";
+      }
 
-          <div class="sb-footer">
-            <div class="sb-footer-main">
-              <div class="sb-bundle-qty-total">
-                <div class="sb-bundle-qty">
-                  <span>Bundle quantity</span>
-                  <div class="sb-bundle-qty-controls">
-                    <button type="button" class="sb-qty-btn sb-qty-minus">−</button>
-                    <input
-                      type="number"
-                      class="sb-bundle-qty-input"
-                      value="1"
-                      min="1"
-                      step="1"
-                    />
-                    <button type="button" class="sb-qty-btn sb-qty-plus">+</button>
-                  </div>
-                </div>
-                <div class="sb-bundle-total">
-                  <span>Bundle total</span>
-                  <div class="sb-bundle-total-price">–</div>
-                </div>
-              </div>
-              <button type="button" class="sb-add-bundle">
-                Add bundle to cart
-              </button>
-            </div>
-          </div>
+      // Final step: quantity, total, add
+      step += 1;
+      html +=
+        '<div class="sb-step">' +
+        (step > 1 ? '<h3 class="sb-step-title">Step ' + step + "</h3>" : "") +
+        '<div class="sb-footer">' +
+        '<div class="sb-footer-figures">' +
+        '<div class="sb-bundle-qty">' +
+        '<span class="sb-field-label">Quantity</span>' +
+        '<div class="sb-bundle-qty-controls">' +
+        '<button type="button" class="sb-qty-btn sb-qty-minus" aria-label="Decrease quantity">−</button>' +
+        '<input type="number" class="sb-bundle-qty-input" value="1" min="1" step="1" inputmode="numeric" aria-label="Bundle quantity">' +
+        '<button type="button" class="sb-qty-btn sb-qty-plus" aria-label="Increase quantity">+</button>' +
+        "</div></div>" +
+        '<div class="sb-bundle-total">' +
+        '<span class="sb-field-label">Bundle total</span>' +
+        '<div class="sb-bundle-total-price">–</div>' +
+        "</div>" +
+        "</div>" +
+        '<button type="button" class="sb-add-bundle">' +
+        '<span class="sb-add-bundle-label">' + escapeHtml(buttonLabel) + "</span>" +
+        "</button>" +
+        "</div>" +
+        '<p class="sb-message" role="status" aria-live="polite"></p>' +
+        "</div>";
 
-        </div>
-      `;
+      html += "</div>";
+      return html;
     }
 
     function wireBundleEvents(block, outputEl) {
@@ -527,9 +543,9 @@
         });
       }
 
-      var optionSelects = outputEl.querySelectorAll(".sb-option-select");
-      optionSelects.forEach(function (sel) {
+      outputEl.querySelectorAll(".sb-option-select").forEach(function (sel) {
         sel.addEventListener("change", function () {
+          showMessage(outputEl, "");
           updateBundlePrices(block, outputEl);
         });
       });
@@ -540,24 +556,24 @@
 
       if (minus) {
         minus.addEventListener("click", function () {
-          var current = getBundleQuantity(outputEl);
-          setBundleQuantity(outputEl, current - 1);
+          setBundleQuantity(outputEl, getBundleQuantity(outputEl) - 1);
           updateBundlePrices(block, outputEl);
         });
       }
 
       if (plus) {
         plus.addEventListener("click", function () {
-          var current = getBundleQuantity(outputEl);
-          setBundleQuantity(outputEl, current + 1);
+          setBundleQuantity(outputEl, getBundleQuantity(outputEl) + 1);
           updateBundlePrices(block, outputEl);
         });
       }
 
       if (qtyInput) {
+        qtyInput.addEventListener("input", function () {
+          updateBundlePrices(block, outputEl);
+        });
         qtyInput.addEventListener("change", function () {
-          var current = getBundleQuantity(outputEl);
-          setBundleQuantity(outputEl, current);
+          setBundleQuantity(outputEl, getBundleQuantity(outputEl));
           updateBundlePrices(block, outputEl);
         });
       }
@@ -565,124 +581,79 @@
       updateBundlePrices(block, outputEl);
     }
 
-    // ---------- PRICE + TOTALS ----------
-
-        function updateBundlePrices(block, outputEl) {
-      var state = block._sbState || {};
-      var items = state.items || [];
-      var sharedSelections = getSelectedSharedOptions(outputEl);
-
-      var bundleSubtotalCents = 0;
-
-      sbLog("updateBundlePrices: starting", {
-        itemCount: items.length,
-        sharedSelections: sharedSelections,
-      });
-
-      items.forEach(function (item) {
-        var perItemSelections = getSelectedItemOptions(outputEl, item.id);
-
-        var variantId = findVariantIdForSelections(
-          item.product,
-          sharedSelections,
-          perItemSelections
-        );
-
-        var itemPriceEl = outputEl.querySelector(
-          '.sb-item-price[data-item-price-for="' + item.id + '"]'
-        );
-
-        var variant = null;
-        if (variantId && item.product && Array.isArray(item.product.variants)) {
-          variant = item.product.variants.find(function (v) {
-            return String(v.id) === String(variantId);
-          });
-        }
-
-        var quantityBase = item.quantity || 1;
-
-        // ---- RAW PRICE DEBUG ----
-        var rawPrice = variant ? variant.price : null;
-        sbLog("Item price computation", {
-          itemId: item.id,
-          productId: item.productId,
-          variantId: variantId,
-          rawPrice: rawPrice,
-          rawPriceType: typeof rawPrice,
-          quantityBase: quantityBase,
-        });
-
-        // /products/{handle}.js -> variant.price is usually cents (integer or numeric string)
-        var priceCents = 0;
-        if (rawPrice != null) {
-          // Normalise to integer
-          if (typeof rawPrice === "number") {
-            priceCents = rawPrice;
-          } else if (typeof rawPrice === "string") {
-            // Log the first few chars so we can eyeball it
-            sbLog("Raw price string", rawPrice, "length", rawPrice.length);
-
-            // If it looks like "6.00" treat as major units and convert
-            if (rawPrice.indexOf(".") >= 0) {
-              var asFloat = parseFloat(rawPrice);
-              if (!isNaN(asFloat)) {
-                priceCents = Math.round(asFloat * 100);
-              }
-            } else {
-              // Treat as integer cents by default
-              var asInt = parseInt(rawPrice, 10);
-              if (!isNaN(asInt)) {
-                priceCents = asInt;
-              }
-            }
-          }
-        }
-
-        if (isNaN(priceCents) || !isFinite(priceCents)) {
-          priceCents = 0;
-        }
-
-        sbLog("Normalised price", {
-          itemId: item.id,
-          priceCents: priceCents,
-        });
-
-        var lineSubtotalCents = priceCents * quantityBase;
-        bundleSubtotalCents += lineSubtotalCents;
-
-        sbLog("Line subtotal", {
-          itemId: item.id,
-          lineSubtotalCents: lineSubtotalCents,
-          runningBundleSubtotalCents: bundleSubtotalCents,
-        });
-
-        if (itemPriceEl) {
-          if (priceCents > 0) {
-            itemPriceEl.textContent =
-              formatMoney(priceCents) +
-              (quantityBase > 1 ? " × " + quantityBase : "");
-          } else {
-            itemPriceEl.textContent = "—";
-          }
-        }
-      });
-
-      var bundleQty = getBundleQuantity(outputEl);
-      var totalCents = bundleSubtotalCents * bundleQty;
-      var totalEl = outputEl.querySelector(".sb-bundle-total-price");
-
-      sbLog("Bundle totals", {
-        bundleSubtotalCents: bundleSubtotalCents,
-        bundleQty: bundleQty,
-        totalCents: totalCents,
-        formattedTotal: formatMoney(totalCents),
-      });
-
-      if (totalEl) {
-        totalEl.textContent = formatMoney(totalCents);
-      }
+    function showMessage(outputEl, text, isError) {
+      var el = outputEl.querySelector(".sb-message");
+      if (!el) return;
+      el.textContent = text || "";
+      el.classList.toggle("sb-message--error", !!isError);
     }
 
+    // ---------- PRICE + TOTALS ----------
+
+    function toCents(rawPrice) {
+      if (typeof rawPrice === "number") return rawPrice;
+      if (typeof rawPrice === "string") {
+        var n = rawPrice.indexOf(".") >= 0
+          ? Math.round(parseFloat(rawPrice) * 100)
+          : parseInt(rawPrice, 10);
+        return isNaN(n) ? 0 : n;
+      }
+      return 0;
+    }
+
+    // Returns { variant, problem } for one bundle item given the current selections.
+    function resolveItem(outputEl, item) {
+      var variantId = findVariantIdForSelections(
+        item.product,
+        getSelectedSharedOptions(outputEl),
+        getSelectedItemOptions(outputEl, item.id)
+      );
+      var variant = null;
+      if (variantId && item.product && Array.isArray(item.product.variants)) {
+        variant = item.product.variants.find(function (v) {
+          return String(v.id) === String(variantId);
+        });
+      }
+      if (!variant) return { variant: null, problem: "Unavailable in this combination" };
+      if (variant.available === false) return { variant: variant, problem: "Sold out" };
+      return { variant: variant, problem: null };
+    }
+
+    function updateBundlePrices(block, outputEl) {
+      var state = block._sbState || {};
+      var items = state.items || [];
+      var subtotal = 0;
+      var complete = state.unresolvedCount ? false : true;
+
+      items.forEach(function (item) {
+        var result = resolveItem(outputEl, item);
+        var quantityBase = item.quantity || 1;
+        var cents = result.variant ? toCents(result.variant.price) : 0;
+        var text;
+
+        if (result.problem) {
+          complete = false;
+          text = result.problem;
+        } else {
+          subtotal += cents * quantityBase;
+          text = formatMoney(cents) + (quantityBase > 1 ? " × " + quantityBase : "");
+        }
+
+        outputEl
+          .querySelectorAll('[data-item-price-for="' + String(item.id).replace(/"/g, '\\"') + '"]')
+          .forEach(function (el) {
+            el.textContent = text;
+            el.classList.toggle("sb-row-price--problem", !!result.problem);
+          });
+      });
+
+      var totalEl = outputEl.querySelector(".sb-bundle-total-price");
+      if (totalEl) {
+        totalEl.textContent = complete
+          ? formatMoney(subtotal * getBundleQuantity(outputEl))
+          : "–";
+      }
+    }
 
     function getSelectedSharedOptions(rootEl) {
       var map = {};
@@ -725,6 +696,8 @@
         return null;
       }
 
+      if (product.variants.length === 1) return product.variants[0].id;
+
       var rawOptionDefs = Array.isArray(product.options)
         ? product.options
         : [];
@@ -739,9 +712,13 @@
         return "";
       });
 
+      var sharedLower = {};
+      Object.keys(shared || {}).forEach(function (k) {
+        sharedLower[k.toLowerCase()] = shared[k];
+      });
       var chosenByIndex = optionNames.map(function (name) {
         var n = String(name || "").trim();
-        return perItem[n] || shared[n] || null;
+        return perItem[n] || sharedLower[n.toLowerCase()] || null;
       });
 
       if (
@@ -767,12 +744,20 @@
 
     // ---------- money + quantity helpers ----------
 
-    // Ignore theme moneyFormat; always treat input as cents
     function formatMoney(cents) {
       var intCents = parseInt(cents, 10);
       if (isNaN(intCents)) intCents = 0;
-      var value = (intCents / 100).toFixed(2);
-      return "£" + value;
+      var currency =
+        (window.Shopify && window.Shopify.currency && window.Shopify.currency.active) ||
+        "GBP";
+      try {
+        return (intCents / 100).toLocaleString(document.documentElement.lang || undefined, {
+          style: "currency",
+          currency: currency,
+        });
+      } catch (e) {
+        return "£" + (intCents / 100).toFixed(2);
+      }
     }
 
     function getBundleQuantity(rootEl) {
@@ -842,103 +827,117 @@
       var state = block._sbState || {};
       var bundleData = state.bundleData || {};
       var items = state.items || [];
+      var addBtn = outputEl.querySelector(".sb-add-bundle");
+      var addLabel = outputEl.querySelector(".sb-add-bundle-label");
+
+      if (block._sbBusy) return;
+      showMessage(outputEl, "");
+
+      // Never add a partial bundle.
+      if (!items.length || state.unresolvedCount > 0) {
+        showMessage(
+          outputEl,
+          "Sorry, part of this bundle is currently unavailable, so it can't be added to your basket.",
+          true
+        );
+        return;
+      }
+
+      var problems = [];
+      var resolved = items.map(function (item, index) {
+        var result = resolveItem(outputEl, item);
+        if (result.problem) {
+          problems.push(itemTitle(item, index) + " (" + result.problem.toLowerCase() + ")");
+        }
+        return { item: item, index: index, variant: result.variant };
+      });
+
+      if (problems.length) {
+        showMessage(outputEl, "Please check your choices: " + problems.join(", ") + ".", true);
+        return;
+      }
 
       var bundleKey = generateBundleKey();
       var title = bundleData.title || "Bundle";
+      var bundleQuantity = getBundleQuantity(outputEl);
 
-      if (!items.length) {
-        alert("This bundle has no resolvable products yet.");
-        return;
-      }
-
-      // Never add a partial bundle: if any product failed to load, stop.
-      if (state.unresolvedCount > 0) {
-        alert(
-          "Sorry, part of this bundle is currently unavailable, so it can't be added to your cart."
-        );
-        return;
-      }
-
-      var sharedSelections = getSelectedSharedOptions(outputEl);
-      var lineItems = [];
-
-      for (var i = 0; i < items.length; i++) {
-        var item = items[i];
-
-        var handle = productIdToHandle(item.productId);
-        if (!handle || !item.product) {
-          console.warn(
-            "[Smart Bundles] Bundle has an unresolved product",
-            item
-          );
-          alert(
-            "Sorry, part of this bundle is currently unavailable, so it can't be added to your cart."
-          );
-          return;
-        }
-
-        var perItemSelections = getSelectedItemOptions(outputEl, item.id);
-
-        var variantId = findVariantIdForSelections(
-          item.product,
-          sharedSelections,
-          perItemSelections
-        );
-
-        var label =
-          item.displayLabel || item.productId || "Item " + (i + 1);
-
-        var bundleQuantity = getBundleQuantity(outputEl);
-
-        if (!variantId) {
-          alert(
-            "Please select all options for “" +
-              label +
-              "” before adding the bundle to your cart."
-          );
-          return;
-        }
-
-        lineItems.push({
-          id: variantId,
-          quantity: (item.quantity || 1) * bundleQuantity,
+      var lineItems = resolved.map(function (r) {
+        return {
+          id: r.variant.id,
+          quantity: (r.item.quantity || 1) * bundleQuantity,
           properties: {
             Bundle: title,
             _bundle_key: bundleKey,
-            Component: label,
+            Component: itemTitle(r.item, r.index),
           },
-        });
+        };
+      });
+
+      var originalLabel = addLabel ? addLabel.textContent : "";
+      block._sbBusy = true;
+      if (addBtn) {
+        addBtn.disabled = true;
+        addBtn.setAttribute("aria-busy", "true");
+      }
+      if (addLabel) addLabel.textContent = "Adding…";
+
+      function reset() {
+        block._sbBusy = false;
+        if (addBtn) {
+          addBtn.disabled = false;
+          addBtn.removeAttribute("aria-busy");
+        }
+        if (addLabel) addLabel.textContent = originalLabel;
       }
 
-      if (!lineItems.length) {
-        alert("This bundle has no resolvable products yet.");
-        return;
-      }
-
-      fetch("/cart/add.js", {
+      fetch(block.dataset.cartAddUrl || "/cart/add.js", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Accept: "application/json",
+          "X-Requested-With": "XMLHttpRequest",
         },
         body: JSON.stringify({ items: lineItems }),
       })
         .then(function (r) {
-          if (!r.ok) {
-            throw new Error("cart/add.js failed with status " + r.status);
-          }
-          return r.json();
+          return r
+            .json()
+            .catch(function () {
+              return {};
+            })
+            .then(function (data) {
+              if (!r.ok) {
+                var err = new Error(data.description || data.message || "HTTP " + r.status);
+                err.userMessage = typeof data.description === "string" ? data.description : null;
+                throw err;
+              }
+              return data;
+            });
         })
         .then(function (cartResponse) {
-          console.log("[Smart Bundles] Cart response:", cartResponse);
-          alert("Bundle added to cart!");
-          window.location.href = "/cart";
+          sbLog("Cart response:", cartResponse);
+          document.dispatchEvent(
+            new CustomEvent("smart-bundles:added", {
+              bubbles: true,
+              detail: { bundleKey: bundleKey, title: title, items: cartResponse.items || [] },
+            })
+          );
+          if (block.dataset.redirectToCart !== "false") {
+            window.location.href = block.dataset.cartUrl || "/cart";
+            return;
+          }
+          showMessage(outputEl, "Bundle added to your basket.");
+          reset();
         })
         .catch(function (err) {
           console.error("[Smart Bundles] Error adding bundle:", err);
-          alert(
-            "Sorry, there was a problem adding the bundle to your cart."
+          showMessage(
+            outputEl,
+            err.userMessage ||
+              "Sorry, there was a problem adding the bundle to your basket. Nothing was added.",
+            true
           );
+          reset();
         });
     }
 
@@ -949,68 +948,321 @@
 </script>
 
 <style>
-  .smart-bundle-block .sb-editor-hint {
-    padding: 0.75rem 1rem;
-    border: 1px dashed #c9cccf;
-    color: #6d7175;
-    font-size: 0.9rem;
+  .smart-bundle-block {
+    --sb-text: rgb(37, 41, 45);
+    --sb-muted: rgba(37, 41, 45, 0.65);
+    --sb-line: rgba(37, 41, 45, 0.12);
+    --sb-card: #f4f4f2;
+    --sb-field: #f4f4f4;
+    --sb-heading-font: "adobe-garamond-pro", Georgia, serif;
+    --sb-ui-font: var(--font-button-family, "Instrument Sans", sans-serif);
+    color: var(--sb-text);
+    margin: 0 0 2rem;
   }
 
-  .smart-bundle-block .sb-bundle {
-    border: 1px solid #e1e3e5;
-    padding: 1.5rem;
-    border-radius: 0.5rem;
+  .smart-bundle-block .sb-editor-hint {
+    padding: 0.75rem 1rem;
+    border: 1px dashed var(--sb-line);
+    color: var(--sb-muted);
+    font-size: 1.3rem;
+  }
+
+  .smart-bundle-block .sb-loading {
+    color: var(--sb-muted);
+    font-size: 1.3rem;
+  }
+
+  /* Header */
+
+  .smart-bundle-block .sb-bundle-header {
+    margin-bottom: 1.6rem;
   }
 
   .smart-bundle-block .sb-bundle-title {
-    margin: 0 0 0.25rem;
+    font-family: var(--sb-heading-font);
+    font-weight: 400;
+    font-size: 2.6rem;
+    letter-spacing: -0.03em;
+    line-height: 1.2;
+    margin: 0 0 0.4rem;
   }
 
   .smart-bundle-block .sb-bundle-description {
+    margin: 0;
+    font-size: 1.3rem;
+    color: var(--sb-muted);
+  }
+
+  /* Cards + rows */
+
+  .smart-bundle-block .sb-card {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    background: var(--sb-card);
+    border: 1px solid var(--sb-line);
+  }
+
+  .smart-bundle-block .sb-card--padded {
+    padding: 1.2rem 1rem 1rem;
+  }
+
+  .smart-bundle-block .sb-card-intro {
     margin: 0 0 1rem;
-    color: #6d7175;
+    font-size: 1.2rem;
   }
 
-  .smart-bundle-block .sb-items {
+  .smart-bundle-block .sb-row {
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: 5rem minmax(0, 1fr) auto;
     gap: 1rem;
-    margin-bottom: 1.5rem;
+    align-items: start;
+    padding: 0.8rem 1rem;
   }
 
-  .smart-bundle-block .sb-item {
-    border: 1px solid #e1e3e5;
-    border-radius: 0.5rem;
-    padding: 0.75rem 1rem;
+  .smart-bundle-block .sb-row + .sb-row {
+    border-top: 1px solid var(--sb-line);
   }
 
-  .smart-bundle-block .sb-item-label {
-    font-weight: 600;
-    margin-bottom: 0.25rem;
+  .smart-bundle-block .sb-thumb {
+    display: block;
+    width: 5rem;
+    aspect-ratio: 1;
+    background: #1c1c1c;
+    overflow: hidden;
   }
 
-  .smart-bundle-block .sb-item-meta {
-    font-size: 0.8rem;
-    color: #6d7175;
-    margin-bottom: 0.5rem;
+  .smart-bundle-block .sb-thumb img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
   }
 
-  .smart-bundle-block .sb-footer {
+  .smart-bundle-block .sb-row-body {
+    min-width: 0;
+  }
+
+  .smart-bundle-block .sb-row-title {
+    display: block;
+    font-family: var(--sb-heading-font);
+    font-size: 1.3rem;
+    line-height: 1.3;
+    color: inherit;
+    text-decoration: none;
+  }
+
+  .smart-bundle-block a.sb-row-title:hover {
+    text-decoration: underline;
+    text-underline-offset: 0.2em;
+  }
+
+  .smart-bundle-block .sb-row-price {
+    font-family: var(--sb-heading-font);
+    font-size: 1.4rem;
+    white-space: nowrap;
     text-align: right;
   }
 
-  .smart-bundle-block .sb-add-bundle {
-    padding: 0.6rem 1.4rem;
-    border-radius: 999px;
-    border: none;
+  .smart-bundle-block .sb-row-price--problem {
+    font-family: inherit;
+    font-size: 1.2rem;
+    font-style: italic;
+    color: var(--sb-muted);
+    white-space: normal;
+    max-width: 9rem;
+  }
+
+  .smart-bundle-block .sb-row--options .sb-field {
+    margin-top: 0.6rem;
+  }
+
+  /* Steps */
+
+  .smart-bundle-block .sb-summary {
+    margin-bottom: 3rem;
+  }
+
+  .smart-bundle-block .sb-step {
+    margin-bottom: 3rem;
+  }
+
+  .smart-bundle-block .sb-step-title {
+    font-family: var(--sb-heading-font);
+    font-weight: 400;
+    font-size: 2rem;
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+    margin: 0 0 1.4rem;
+  }
+
+  /* Fields */
+
+  .smart-bundle-block .sb-field + .sb-field {
+    margin-top: 0.8rem;
+  }
+
+  .smart-bundle-block .sb-field-label {
+    display: block;
+    font-family: var(--sb-ui-font);
+    font-size: 0.9rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--sb-muted);
+    margin-bottom: 0.4rem;
+  }
+
+  .smart-bundle-block .sb-select {
+    position: relative;
+  }
+
+  .smart-bundle-block .sb-select::after {
+    content: "";
+    position: absolute;
+    right: 1.2rem;
+    top: 50%;
+    width: 0.6rem;
+    height: 0.6rem;
+    border-right: 1px solid currentColor;
+    border-bottom: 1px solid currentColor;
+    transform: translateY(-70%) rotate(45deg);
+    pointer-events: none;
+  }
+
+  .smart-bundle-block .sb-option-select {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    margin: 0;
+    padding: 0.8rem 3.2rem 0.8rem 0.9rem;
+    font-family: var(--sb-ui-font);
+    font-size: 1.4rem;
+    line-height: 1.3;
+    color: var(--sb-text);
+    background: var(--sb-field);
+    border: 1px solid rgba(37, 41, 45, 0.55);
+    border-radius: 4px;
     cursor: pointer;
-    background: #000;
-    color: #fff;
-    font-weight: 600;
+  }
+
+  .smart-bundle-block .sb-option-select:focus-visible {
+    outline: 2px solid var(--sb-text);
+    outline-offset: 1px;
+  }
+
+  /* Footer: quantity, total, add */
+
+  .smart-bundle-block .sb-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 1.6rem 2.4rem;
+  }
+
+  .smart-bundle-block .sb-footer-figures {
+    display: flex;
+    align-items: flex-end;
+    gap: 1.6rem;
+  }
+
+  .smart-bundle-block .sb-bundle-qty-controls {
+    display: inline-flex;
+    align-items: stretch;
+    background: var(--sb-field);
+    border: 1px solid var(--sb-line);
+    height: 3.6rem;
+  }
+
+  .smart-bundle-block .sb-qty-btn {
+    width: 3rem;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font-size: 1.4rem;
+    cursor: pointer;
+  }
+
+  .smart-bundle-block .sb-bundle-qty-input {
+    width: 3rem;
+    border: 0;
+    background: transparent;
+    text-align: center;
+    font-family: var(--sb-ui-font);
+    font-size: 1.4rem;
+    color: inherit;
+    -moz-appearance: textfield;
+  }
+
+  .smart-bundle-block .sb-bundle-qty-input::-webkit-outer-spin-button,
+  .smart-bundle-block .sb-bundle-qty-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  .smart-bundle-block .sb-bundle-total-price {
+    font-family: var(--sb-heading-font);
+    font-size: 1.8rem;
+    line-height: 3.6rem;
+  }
+
+  /* Matches the theme's "Add to basket" button */
+  .smart-bundle-block .sb-add-bundle {
+    flex: 1 1 18rem;
+    min-height: 4.3rem;
+    margin: 0;
+    padding: 1.1rem 2.8rem;
+    border: 0;
+    border-radius: 0;
+    background: rgb(36, 34, 31);
+    color: rgb(244, 244, 244);
+    font-family: var(--sb-ui-font);
+    font-size: 1.4rem;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: opacity 0.15s ease;
   }
 
   .smart-bundle-block .sb-add-bundle:hover {
-    opacity: 0.9; 
+    opacity: 0.88;
+  }
+
+  .smart-bundle-block .sb-add-bundle:focus-visible {
+    outline: 2px solid rgb(36, 34, 31);
+    outline-offset: 2px;
+  }
+
+  .smart-bundle-block .sb-add-bundle[disabled] {
+    opacity: 0.6;
+    cursor: progress;
+  }
+
+  .smart-bundle-block .sb-message {
+    margin: 1rem 0 0;
+    font-size: 1.3rem;
+  }
+
+  .smart-bundle-block .sb-message:empty {
+    display: none;
+  }
+
+  .smart-bundle-block .sb-message--error {
+    color: #9b2c1f;
+  }
+
+  @media (max-width: 480px) {
+    .smart-bundle-block .sb-row {
+      grid-template-columns: 4.4rem minmax(0, 1fr) auto;
+      gap: 0.8rem;
+    }
+
+    .smart-bundle-block .sb-thumb {
+      width: 4.4rem;
+    }
+
+    .smart-bundle-block .sb-add-bundle {
+      flex-basis: 100%;
+    }
   }
 </style>
 
@@ -1037,6 +1289,25 @@
       "label": "Metafield key",
       "default": "smart_bundle_id",
       "info": "Product metafield (single line text) holding the Bundle ID from the Smart Bundles app."
+    },
+    {
+      "type": "checkbox",
+      "id": "show_title",
+      "label": "Show bundle title and description",
+      "info": "Turn off if the template already shows the product title.",
+      "default": true
+    },
+    {
+      "type": "text",
+      "id": "button_label",
+      "label": "Button label",
+      "default": "Add bundle to basket"
+    },
+    {
+      "type": "checkbox",
+      "id": "redirect_to_cart",
+      "label": "Go to the basket after adding",
+      "default": true
     }
   ]
 }
