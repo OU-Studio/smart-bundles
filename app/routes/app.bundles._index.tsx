@@ -133,6 +133,11 @@ export default function BundlesIndexPage() {
                       {bundle.items.length} items ·{" "}
                       {bundle.handle || bundle.id}
                     </div>
+
+                    <div style={{ fontSize: "12px", color: "#6d7175" }}>
+                      Bundle ID:{" "}
+                      <code style={{ userSelect: "all" }}>{bundle.id}</code>
+                    </div>
                   </div>
 
                   <s-stack direction="inline" gap="base">
