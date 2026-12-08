@@ -22,6 +22,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       include: {
         items: true,
         options: true,
+        hiddenValues: true,
       },
     });
 
@@ -42,6 +43,13 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         description: bundle.description,
         items: bundle.items,
         options: bundle.options,
+        // Option values switched off in the app, as { itemId, optionName, value }.
+        // itemId null means hidden for every item.
+        hiddenValues: bundle.hiddenValues.map((hidden) => ({
+          itemId: hidden.itemId,
+          optionName: hidden.optionName,
+          value: hidden.value,
+        })),
       }),
       {
         status: 200,

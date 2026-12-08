@@ -46,8 +46,9 @@ model Bundle {
   createdAt   DateTime      @default(now())
   updatedAt   DateTime      @updatedAt
 
-  items   BundleItem[]
-  options BundleOption[]
+  items        BundleItem[]
+  options      BundleOption[]
+  hiddenValues BundleHiddenValue[]
 }
 
 model BundleItem {
@@ -66,6 +67,17 @@ model BundleOption {
   bundleId   String
   optionName String
   scope      BundleOptionScope @default(PER_ITEM)
+
+  bundle Bundle @relation(fields: [bundleId], references: [id], onDelete: Cascade)
+}
+
+// An option value the merchant has switched off, so the storefront doesn't offer it.
+model BundleHiddenValue {
+  id         String  @id @default(cuid())
+  bundleId   String
+  itemId     String? // null = hidden for every item (shared option)
+  optionName String
+  value      String
 
   bundle Bundle @relation(fields: [bundleId], references: [id], onDelete: Cascade)
 }

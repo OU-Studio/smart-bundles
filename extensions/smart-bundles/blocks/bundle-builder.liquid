@@ -101,7 +101,7 @@
               return (a.sortOrder || 0) - (b.sortOrder || 0);
             });
 
-            buildClientBundleState(items)
+            buildClientBundleState(items, data.hiddenValues)
               .then(function (state) {
                 block._sbState = {
                   bundleData: data,
@@ -307,8 +307,31 @@
       });
     }
 
+    // Drop option values switched off in the app. hiddenValues entries are
+    // { itemId, optionName, value }; itemId null hides the value for every item.
+    function removeHiddenValues(computeProduct, hiddenValues) {
+      if (!Array.isArray(hiddenValues) || !hiddenValues.length) return computeProduct;
+
+      computeProduct.options = computeProduct.options.map(function (opt) {
+        return {
+          name: opt.name,
+          values: opt.values.filter(function (val) {
+            return !hiddenValues.some(function (hidden) {
+              return (
+                (hidden.itemId == null || hidden.itemId === computeProduct.id) &&
+                String(hidden.optionName).trim().toLowerCase() === opt.name.toLowerCase() &&
+                String(hidden.value).trim() === String(val).trim()
+              );
+            });
+          }),
+        };
+      });
+
+      return computeProduct;
+    }
+
     // Fetch products + compute shared/per-item options
-    function buildClientBundleState(items) {
+    function buildClientBundleState(items, hiddenValues) {
       var resolvable = (items || []).filter(function (item) {
         return !!productIdToHandle(item.productId);
       });
@@ -361,7 +384,10 @@
           itemsWithProducts.push(itemWithProduct);
 
           computeInput.push(
-            buildProductOptionsForCompute(res.item.id, res.product)
+            removeHiddenValues(
+              buildProductOptionsForCompute(res.item.id, res.product),
+              hiddenValues
+            )
           );
         });
 

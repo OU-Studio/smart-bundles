@@ -12,16 +12,14 @@ function normalizeValues(values: string[] | null | undefined): string[] {
     .map((v) => v.trim())
     .filter((v) => v.length > 0);
 
-  // unique + sorted
-  return Array.from(new Set(cleaned)).sort((a, b) =>
-    a.localeCompare(b, undefined, { sensitivity: 'base' })
-  );
+  // unique, in the product's own order (same as the storefront)
+  return Array.from(new Set(cleaned));
 }
 
-function buildOptionKey(option: NormalizedProductOption): string {
-  return `${option.name.trim()}::${option.values.join('|')}`;
-}
-
+// Mirrors computeBundleOptionsClient in the storefront block, so the admin
+// preview matches the live page: an option name that appears on two or more
+// products (e.g. "Finish") is shared, offering only the values every one of
+// those products has. Everything else stays per item.
 export function computeBundleOptions(
   products: ProductWithOptions[]
 ): BundleOptionsResult {
@@ -34,10 +32,13 @@ export function computeBundleOptions(
     return result;
   }
 
-  const numProducts = products.length;
-
   const perProductNormalized: Record<string, NormalizedProductOption[]> = {};
-  const optionKeyCounts: Record<string, number> = {};
+  // lower-cased name -> { name, productIds, values }
+  const byName: Record<
+    string,
+    { name: string; productIds: string[]; values: string[] | null }
+  > = {};
+  const nameOrder: string[] = [];
 
   for (const product of products) {
     const normalizedOptions: NormalizedProductOption[] = (product.options || [])
@@ -45,47 +46,48 @@ export function computeBundleOptions(
       .map((opt) => ({
         name: opt.name.trim(),
         values: normalizeValues(opt.values),
-      }));
+      }))
+      // Single-variant products only have "Title: Default Title"
+      .filter(
+        (opt) =>
+          !(
+            opt.name.toLowerCase() === 'title' &&
+            opt.values.length === 1 &&
+            opt.values[0].toLowerCase() === 'default title'
+          )
+      );
 
     perProductNormalized[product.id] = normalizedOptions;
 
-    const seenKeysForThisProduct = new Set<string>();
-
     for (const opt of normalizedOptions) {
-      const key = buildOptionKey(opt);
-      if (seenKeysForThisProduct.has(key)) continue;
-      seenKeysForThisProduct.add(key);
-      optionKeyCounts[key] = (optionKeyCounts[key] || 0) + 1;
-    }
-  }
-
-  const sharedKeys = new Set<string>();
-
-  if (numProducts > 1) {
-    for (const [key, count] of Object.entries(optionKeyCounts)) {
-      if (count === numProducts) {
-        sharedKeys.add(key);
+      const key = opt.name.toLowerCase();
+      if (!byName[key]) {
+        byName[key] = { name: opt.name, productIds: [], values: null };
+        nameOrder.push(key);
       }
+      const entry = byName[key];
+      if (entry.productIds.includes(product.id)) continue;
+      entry.productIds.push(product.id);
+      entry.values =
+        entry.values === null
+          ? [...opt.values]
+          : entry.values.filter((v) => opt.values.includes(v));
     }
   }
 
-  const keyToOption: Record<string, NormalizedProductOption> = {};
-  for (const opts of Object.values(perProductNormalized)) {
-    for (const opt of opts) {
-      const key = buildOptionKey(opt);
-      if (!keyToOption[key]) {
-        keyToOption[key] = opt;
-      }
+  const sharedNames = new Set<string>();
+
+  for (const key of nameOrder) {
+    const entry = byName[key];
+    if (entry.productIds.length > 1 && entry.values && entry.values.length) {
+      sharedNames.add(key);
+      result.sharedOptions.push({ name: entry.name, values: entry.values });
     }
   }
-
-  result.sharedOptions = Array.from(sharedKeys).map(
-    (key) => keyToOption[key]
-  );
 
   for (const [productId, opts] of Object.entries(perProductNormalized)) {
     result.perProductOptions[productId] = opts.filter(
-      (opt) => !sharedKeys.has(buildOptionKey(opt))
+      (opt) => !sharedNames.has(opt.name.toLowerCase())
     );
   }
 

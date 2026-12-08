@@ -39,6 +39,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
       items: {
         orderBy: { sortOrder: "asc" },
       },
+      hiddenValues: true,
     },
   });
 
@@ -212,8 +213,42 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
         bundleId: id,
       },
     });
+    await prisma.bundleHiddenValue.deleteMany({
+      where: {
+        itemId,
+        bundleId: id,
+      },
+    });
 
     return { redirectTo: `/app/bundles/${id}`, toast: "Product removed" };
+  }
+
+  // -------- Show / hide an option value on the storefront --------
+  if (intent === "toggleHiddenValue") {
+    // Empty itemId = a shared option, hidden for every item
+    const itemId = String(formData.get("itemId") || "") || null;
+    const optionName = String(formData.get("optionName") || "").trim();
+    const value = String(formData.get("value") || "").trim();
+
+    if (!optionName || !value) {
+      return { error: "Missing option name or value." };
+    }
+
+    const existing = await prisma.bundleHiddenValue.findFirst({
+      where: { bundleId: id, itemId, optionName, value },
+    });
+
+    if (existing) {
+      await prisma.bundleHiddenValue.delete({
+        where: { id: existing.id },
+      });
+      return { toast: `${value} is visible` };
+    }
+
+    await prisma.bundleHiddenValue.create({
+      data: { bundleId: id, itemId, optionName, value },
+    });
+    return { toast: `${value} is hidden` };
   }
 
   return { error: "Unknown action." };
@@ -273,6 +308,8 @@ export default function EditBundlePage() {
         type: "product",
         multiple: false,
         action: "select",
+        // Pick whole products only; every variant is included in the bundle
+        filter: { variants: false },
       });
 
       if (selected && selected.length > 0) {
@@ -312,6 +349,49 @@ export default function EditBundlePage() {
 
   function removeItem(itemId: string) {
     submit({ intent: "deleteItem", itemId }, { method: "post" });
+  }
+
+  // itemId null = shared option (applies to every item)
+  function isHidden(itemId: string | null, optionName: string, value: string) {
+    return (bundle.hiddenValues || []).some(
+      (hidden: any) =>
+        (hidden.itemId === null || hidden.itemId === itemId) &&
+        hidden.optionName === optionName &&
+        hidden.value === value,
+    );
+  }
+
+  function toggleHiddenValue(
+    itemId: string | null,
+    optionName: string,
+    value: string,
+  ) {
+    submit(
+      { intent: "toggleHiddenValue", itemId: itemId || "", optionName, value },
+      { method: "post" },
+    );
+  }
+
+  function valueChips(itemId: string | null, opt: any) {
+    return (Array.isArray(opt.values) ? opt.values : []).map((value: string) => {
+      const hidden = isHidden(itemId, opt.name, value);
+      // A shared value hidden for everything can only be shown again from Shared
+      const lockedByShared = itemId !== null && isHidden(null, opt.name, value);
+
+      return (
+        <span key={value} style={hidden ? { opacity: 0.5 } : undefined}>
+          <s-clickable-chip
+            color={hidden ? "subdued" : "base"}
+            disabled={lockedByShared}
+            accessibilityLabel={`${hidden ? "Show" : "Hide"} ${opt.name} ${value}`}
+            onClick={() => toggleHiddenValue(itemId, opt.name, value)}
+          >
+            <s-icon slot="graphic" type={hidden ? "hide" : "view"} size="small" />
+            {hidden ? <s>{value}</s> : value}
+          </s-clickable-chip>
+        </span>
+      );
+    });
   }
 
   function itemName(item: any) {
@@ -513,6 +593,8 @@ export default function EditBundlePage() {
               <s-text color="subdued">
                 Read from the products in Shopify. Shared options are chosen
                 once for the whole bundle, the rest are chosen per product.
+                Click a value to hide it on the live bundle, and click it again
+                to bring it back.
               </s-text>
             </s-paragraph>
 
@@ -531,11 +613,7 @@ export default function EditBundlePage() {
                     alignItems="center"
                   >
                     <s-text type="strong">{opt.name}:</s-text>
-                    {(Array.isArray(opt.values) ? opt.values : []).map(
-                      (value: string) => (
-                        <s-badge key={value}>{value}</s-badge>
-                      ),
-                    )}
+                    {valueChips(null, opt)}
                   </s-stack>
                 ))
               )}
@@ -564,11 +642,7 @@ export default function EditBundlePage() {
                           alignItems="center"
                         >
                           <s-text>{opt.name}:</s-text>
-                          {(Array.isArray(opt.values) ? opt.values : []).map(
-                            (value: string) => (
-                              <s-badge key={value}>{value}</s-badge>
-                            ),
-                          )}
+                          {valueChips(item.id, opt)}
                         </s-stack>
                       ))
                     )}
@@ -605,6 +679,9 @@ export default function EditBundlePage() {
             {bundle.items.length === 1 ? "product" : "products"}
           </s-text>
           <s-text>{sharedOptions.length} shared options</s-text>
+          <s-text>
+            {(bundle.hiddenValues || []).length} hidden option values
+          </s-text>
           <s-text color="subdued">
             Updated {new Date(bundle.updatedAt).toLocaleDateString()}
           </s-text>
