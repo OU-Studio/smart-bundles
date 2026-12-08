@@ -8,6 +8,8 @@ import {
   useActionData,
   useLoaderData,
   useNavigate,
+  useNavigation,
+  useSubmit,
 } from "react-router";
 import { useEffect, useState } from "react";
 import { useAppBridge } from "@shopify/app-bridge-react";
@@ -44,9 +46,13 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     throw new Response("Bundle not found", { status: 404 });
   }
 
-  // --- NEW: fetch Shopify product options and compute shared/per-item options ---
+  // --- Fetch Shopify product options and compute shared/per-item options ---
 
   let computedOptions: any = null;
+
+  // Product title + image per bundle item id, for display only
+  const productInfo: Record<string, { title: string; imageUrl: string | null }> =
+    {};
 
   if (bundle.items.length > 0) {
     const productsForOptions: ProductWithOptions[] = [];
@@ -62,6 +68,9 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
               productByHandle(handle: $handle) {
                 id
                 title
+                featuredImage {
+                  url
+                }
                 options {
                   name
                   values
@@ -77,6 +86,11 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
         const json = await response.json();
         const productNode = json?.data?.productByHandle;
         if (!productNode) continue;
+
+        productInfo[item.id] = {
+          title: productNode.title ?? handle,
+          imageUrl: productNode.featuredImage?.url ?? null,
+        };
 
         // Use the bundle item id as the "id" so we can map options back to items
         const productWithOptions: ProductWithOptions = {
@@ -107,7 +121,7 @@ export const loader = async ({ request, params }: LoaderFunctionArgs) => {
     }
   }
 
-  return { bundle, computedOptions };
+  return { bundle, computedOptions, productInfo };
 };
 
 export const action = async ({ request, params }: ActionFunctionArgs) => {
@@ -151,12 +165,13 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       },
     });
 
-    return { redirectTo: "/app/bundles" };
+    return { redirectTo: "/app/bundles", toast: "Bundle saved" };
   }
 
   // -------- Add a bundle item --------
   if (intent === "addItem") {
     const productId = String(formData.get("productId") || "").trim();
+    const productTitle = String(formData.get("productTitle") || "").trim();
     const displayLabel = String(formData.get("displayLabel") || "").trim();
 
     if (!productId) {
@@ -174,13 +189,13 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       data: {
         bundleId: id,
         productId,
-        productTitle: null,
+        productTitle: productTitle || null,
         displayLabel: displayLabel || null,
         sortOrder: count,
       },
     });
 
-    return { redirectTo: `/app/bundles/${id}` };
+    return { redirectTo: `/app/bundles/${id}`, toast: "Product added" };
   }
 
   // -------- Delete a bundle item --------
@@ -198,63 +213,59 @@ export const action = async ({ request, params }: ActionFunctionArgs) => {
       },
     });
 
-    return { redirectTo: `/app/bundles/${id}` };
+    return { redirectTo: `/app/bundles/${id}`, toast: "Product removed" };
   }
 
   return { error: "Unknown action." };
 };
 
-
-
 function intentIsAddItem(actionData: any) {
   return actionData?.error && actionData?.intent === "addItem";
 }
 
-function intentIsAddOption(actionData: any) {
-  return actionData?.error && actionData?.intent === "addOption";
-}
-
 export default function EditBundlePage() {
-  const { bundle, computedOptions } = useLoaderData() as {
+  const { bundle, computedOptions, productInfo } = useLoaderData() as {
     bundle: any;
     computedOptions?: any;
+    productInfo: Record<string, { title: string; imageUrl: string | null }>;
   };
   const actionData = useActionData() as any;
   const navigate = useNavigate();
+  const navigation = useNavigation();
+  const submit = useSubmit();
   const shopify = useAppBridge();
 
   const [pickedProductId, setPickedProductId] = useState("");
   const [pickedProductTitle, setPickedProductTitle] = useState("");
+  const [pickedProductImage, setPickedProductImage] = useState("");
+  const [displayLabel, setDisplayLabel] = useState("");
 
   const sharedOptions = computedOptions?.sharedOptions || [];
   const perItemOptions = computedOptions?.perProductOptions || {};
 
-    // Build a list of suggested option names from Shopify products
-  const optionNameSuggestions: string[] = (() => {
-    const names = new Set<string>();
-
-    sharedOptions.forEach((opt: any) => {
-      if (opt?.name) names.add(String(opt.name));
-    });
-
-    Object.values(perItemOptions).forEach((opts: any) => {
-      (opts || []).forEach((opt: any) => {
-        if (opt?.name) names.add(String(opt.name));
-      });
-    });
-
-    return Array.from(names).sort((a, b) =>
-      String(a).localeCompare(String(b), undefined, { sensitivity: "base" })
-    );
-  })();
-
-
+  const submittingIntent =
+    navigation.state === "submitting"
+      ? String(navigation.formData?.get("intent") || "")
+      : "";
 
   useEffect(() => {
+    if (actionData?.toast) {
+      shopify.toast.show(actionData.toast);
+    }
     if (actionData?.redirectTo) {
       navigate(actionData.redirectTo);
     }
-  }, [actionData?.redirectTo, navigate]);
+  }, [actionData, navigate, shopify]);
+
+  // Clear the add-product form once a product has been added
+  useEffect(() => {
+    if (actionData?.toast === "Product added") {
+      setPickedProductId("");
+      setPickedProductTitle("");
+      setPickedProductImage("");
+      setDisplayLabel("");
+    }
+  }, [actionData]);
 
   async function openProductPicker() {
     try {
@@ -280,244 +291,325 @@ export default function EditBundlePage() {
         }
 
         setPickedProductTitle(product.title || "");
+        setPickedProductImage(product.images?.[0]?.originalSrc || "");
       }
     } catch (err) {
       console.error("Error opening product picker", err);
     }
   }
 
+  async function copyBundleId() {
+    try {
+      await navigator.clipboard.writeText(bundle.id);
+      shopify.toast.show("Bundle ID copied");
+    } catch (err) {
+      console.error("[Smart Bundles] Could not copy Bundle ID", err);
+      shopify.toast.show("Couldn't copy. Select the ID and copy it manually.", {
+        isError: true,
+      });
+    }
+  }
+
+  function removeItem(itemId: string) {
+    submit({ intent: "deleteItem", itemId }, { method: "post" });
+  }
+
+  function itemName(item: any) {
+    return (
+      item.displayLabel ||
+      productInfo[item.id]?.title ||
+      item.productTitle ||
+      item.productId
+    );
+  }
+
   return (
-    <s-page heading={`Edit Bundle: ${bundle.title || "(Untitled)"}`}>
+    <s-page heading={bundle.title || "(Untitled bundle)"}>
+      <s-link slot="breadcrumb-actions" href="/app/bundles">
+        Bundles
+      </s-link>
+
+      {actionData?.error && !intentIsAddItem(actionData) && (
+        <s-banner tone="critical" heading="Something went wrong">
+          {actionData.error}
+        </s-banner>
+      )}
+
       {/* MAIN BUNDLE DETAILS */}
-      <s-section>
+      <s-section heading="Bundle details">
         <Form method="post">
           <input type="hidden" name="intent" value="updateBundle" />
           <s-stack direction="block" gap="base">
-            <div>
-              <label htmlFor="title">Title</label>
-              <br />
-              <input
-                id="title"
-                name="title"
-                defaultValue={bundle.title ?? ""}
-                required
-                style={{ width: "100%" }}
-              />
-            </div>
+            <s-text-field
+              label="Title"
+              name="title"
+              defaultValue={bundle.title ?? ""}
+              required
+            />
 
-            <div>
-              <label htmlFor="handle">Handle</label>
-              <br />
-              <input
-                id="handle"
-                name="handle"
-                defaultValue={bundle.handle ?? ""}
-                required
-                style={{ width: "100%" }}
-              />
-            </div>
+            <s-text-field
+              label="Handle"
+              name="handle"
+              defaultValue={bundle.handle ?? ""}
+              required
+              details="A unique, lowercase name for this bundle."
+            />
 
-            <div>
-              <label htmlFor="description">Description</label>
-              <br />
-              <textarea
-                id="description"
-                name="description"
-                rows={4}
-                defaultValue={bundle.description ?? ""}
-                style={{ width: "100%" }}
-              />
-            </div>
+            <s-text-area
+              label="Description"
+              name="description"
+              rows={4}
+              defaultValue={bundle.description ?? ""}
+              details="Optional. For your own reference."
+            />
 
-            {actionData?.error && !actionData?.intent && (
-              <p style={{ color: "red" }}>{actionData.error}</p>
-            )}
-
-            <button type="submit">Save bundle details</button>
+            <s-stack direction="inline" justifyContent="end">
+              <s-button
+                variant="primary"
+                type="submit"
+                {...(submittingIntent === "updateBundle"
+                  ? { loading: true }
+                  : {})}
+              >
+                Save details
+              </s-button>
+            </s-stack>
           </s-stack>
         </Form>
       </s-section>
 
       {/* BUNDLE ITEMS */}
-      <s-section heading="Bundle items">
-        {bundle.items.length === 0 ? (
-          <s-text>No items in this bundle yet.</s-text>
-        ) : (
-          <ul style={{ paddingLeft: "1.2rem" }}>
-            {bundle.items.map((item: any) => (
-              <li key={item.id} style={{ marginBottom: "0.5rem" }}>
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: "1rem",
-                    alignItems: "center",
-                  }}
-                >
-                  <div>
-                    <strong>{item.displayLabel || item.productId}</strong>{" "}
-                    <span style={{ color: "#6d7175", fontSize: "12px" }}>
-                      (Product: {item.productId})
-                    </span>
-                  </div>
-
-                  <Form method="post">
-                    <input type="hidden" name="intent" value="deleteItem" />
-                    <input type="hidden" name="itemId" value={item.id} />
-                    <button
-                      type="submit"
-                      style={{
-                        border: "none",
-                        background: "transparent",
-                        color: "#c41e3a",
-                        cursor: "pointer",
-                        padding: 0,
-                      }}
-                    >
-                      Remove
-                    </button>
-                  </Form>
-                </div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </s-section>
-
-      {/* ADD ITEM FORM WITH PRODUCT PICKER */}
-      <s-section heading="Add item">
-        <Form method="post">
-          <input type="hidden" name="intent" value="addItem" />
-          <s-stack direction="block" gap="base">
-            <div>
-              <label htmlFor="productId">Product ID (handle)</label>
-              <br />
-              <input
-                id="productId"
-                name="productId"
-                value={pickedProductId}
-                onChange={(e) => setPickedProductId(e.target.value)}
-                placeholder="Click 'Pick product' or type a product handle"
-                style={{ width: "100%" }}
-              />
-              {pickedProductTitle && (
-                <div style={{ marginTop: "4px", color: "#6d7175" }}>
-                  Selected product: {pickedProductTitle}
-                </div>
-              )}
-            </div>
-
-            <div>
-              <label htmlFor="displayLabel">Display label (optional)</label>
-              <br />
-              <input
-                id="displayLabel"
-                name="displayLabel"
-                placeholder="e.g. Basin Mixer Tap"
-                style={{ width: "100%" }}
-              />
-            </div>
-
-            {intentIsAddItem(actionData) && (
-              <p style={{ color: "red" }}>{actionData.error}</p>
-            )}
-
-            <div style={{ display: "flex", gap: "8px" }}>
-              <button
-                type="button"
-                onClick={openProductPicker}
-                style={{ flex: 1 }}
-              >
-                Pick product
-              </button>
-              <button type="submit" style={{ flex: 1 }}>
-                Add item to bundle
-              </button>
-            </div>
-          </s-stack>
-        </Form>
-      </s-section>
-
-            {/* DETECTED OPTIONS (from Shopify products) */}
-      {computedOptions && (
-        <s-section heading="Detected options (preview)">
+      <s-section heading="Products">
+        <s-stack direction="block" gap="base">
           {bundle.items.length === 0 ? (
-            <s-text>
-              No items in this bundle yet, so there are no options to detect.
-            </s-text>
+            <s-box padding="base" background="subdued" borderRadius="base">
+              <s-text color="subdued">
+                No products in this bundle yet. Add the first one below.
+              </s-text>
+            </s-box>
           ) : (
-            <>
-              <div style={{ marginBottom: "0.75rem" }}>
-                <strong>Shared options across all items:</strong>
-                {sharedOptions.length === 0 ? (
-                  <p style={{ fontSize: "13px", color: "#6d7175" }}>
-                    None detected. Each product only has its own unique options.
-                  </p>
-                ) : (
-                  <ul style={{ marginTop: "0.25rem", paddingLeft: "1.1rem" }}>
-                    {sharedOptions.map((opt: any) => (
-                      <li key={opt.name}>
-                        {opt.name}:{" "}
-                        {Array.isArray(opt.values) ? opt.values.join(", ") : ""}
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-
-              <div>
-                <strong>Options per bundle item:</strong>
-                {bundle.items.map((item: any) => {
-                  const optionsForItem = perItemOptions[item.id] || [];
-                  if (optionsForItem.length === 0) {
-                    return (
-                      <p
-                        key={item.id}
-                        style={{
-                          fontSize: "13px",
-                          color: "#6d7175",
-                          marginTop: "0.25rem",
-                        }}
-                      >
-                        {item.displayLabel || item.productId}: no unique options
-                        (only shared ones).
-                      </p>
-                    );
-                  }
-
-                  return (
-                    <div key={item.id} style={{ marginTop: "0.5rem" }}>
-                      <p
-                        style={{
-                          fontSize: "13px",
-                          fontWeight: 600,
-                          marginBottom: "0.25rem",
-                        }}
-                      >
-                        {item.displayLabel || item.productId}
-                      </p>
-                      <ul style={{ marginTop: 0, paddingLeft: "1.1rem" }}>
-                        {optionsForItem.map((opt: any) => (
-                          <li key={opt.name}>
-                            {opt.name}:{" "}
-                            {Array.isArray(opt.values)
-                              ? opt.values.join(", ")
-                              : ""}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
+            <s-table variant="list">
+              <s-table-header-row>
+                <s-table-header listSlot="primary">Product</s-table-header>
+                <s-table-header listSlot="secondary">Handle</s-table-header>
+                <s-table-header>
+                  <s-text accessibilityVisibility="exclusive">Actions</s-text>
+                </s-table-header>
+              </s-table-header-row>
+              <s-table-body>
+                {bundle.items.map((item: any) => (
+                  <s-table-row key={item.id}>
+                    <s-table-cell>
+                      <s-stack direction="inline" gap="base" alignItems="center">
+                        <s-thumbnail
+                          size="small-200"
+                          src={productInfo[item.id]?.imageUrl || undefined}
+                          alt={itemName(item)}
+                        />
+                        <s-stack direction="block">
+                          <s-text type="strong">{itemName(item)}</s-text>
+                          {item.displayLabel && productInfo[item.id]?.title && (
+                            <s-text color="subdued">
+                              {productInfo[item.id].title}
+                            </s-text>
+                          )}
+                          {!productInfo[item.id] && (
+                            <s-text tone="warning">
+                              Product not found in Shopify
+                            </s-text>
+                          )}
+                        </s-stack>
+                      </s-stack>
+                    </s-table-cell>
+                    <s-table-cell>
+                      <s-text color="subdued">{item.productId}</s-text>
+                    </s-table-cell>
+                    <s-table-cell>
+                      <s-stack direction="inline" justifyContent="end">
+                        <s-button
+                          variant="tertiary"
+                          tone="critical"
+                          icon="delete"
+                          accessibilityLabel={`Remove ${itemName(item)}`}
+                          onClick={() => removeItem(item.id)}
+                        />
+                      </s-stack>
+                    </s-table-cell>
+                  </s-table-row>
+                ))}
+              </s-table-body>
+            </s-table>
           )}
-        </s-section>
 
-        
+          <s-divider />
+
+          {/* ADD ITEM FORM WITH PRODUCT PICKER */}
+          <Form method="post">
+            <input type="hidden" name="intent" value="addItem" />
+            <input type="hidden" name="productTitle" value={pickedProductTitle} />
+            <s-stack direction="block" gap="base">
+              <s-heading>Add a product</s-heading>
+
+              {pickedProductTitle ? (
+                <s-box padding="small" borderWidth="base" borderRadius="base">
+                  <s-stack direction="inline" gap="base" alignItems="center">
+                    <s-thumbnail
+                      size="small-200"
+                      src={pickedProductImage || undefined}
+                      alt={pickedProductTitle}
+                    />
+                    <s-text type="strong">{pickedProductTitle}</s-text>
+                    <s-button variant="tertiary" onClick={openProductPicker}>
+                      Change
+                    </s-button>
+                  </s-stack>
+                </s-box>
+              ) : (
+                <s-stack direction="inline">
+                  <s-button icon="product-add" onClick={openProductPicker}>
+                    Browse products
+                  </s-button>
+                </s-stack>
+              )}
+
+              <s-grid gridTemplateColumns="1fr 1fr" gap="base">
+                <s-text-field
+                  label="Product handle"
+                  name="productId"
+                  value={pickedProductId}
+                  placeholder="Browse products or type a handle"
+                  onInput={(e: any) => setPickedProductId(e.currentTarget.value)}
+                  error={intentIsAddItem(actionData) ? actionData.error : undefined}
+                />
+
+                <s-text-field
+                  label="Display label"
+                  name="displayLabel"
+                  value={displayLabel}
+                  placeholder="e.g. Basin Mixer Tap"
+                  details="Optional. Shown instead of the product title."
+                  onInput={(e: any) => setDisplayLabel(e.currentTarget.value)}
+                />
+              </s-grid>
+
+              <s-stack direction="inline" justifyContent="end">
+                <s-button
+                  type="submit"
+                  {...(submittingIntent === "addItem" ? { loading: true } : {})}
+                >
+                  Add to bundle
+                </s-button>
+              </s-stack>
+            </s-stack>
+          </Form>
+        </s-stack>
+      </s-section>
+
+      {/* DETECTED OPTIONS (from Shopify products) */}
+      {computedOptions && bundle.items.length > 0 && (
+        <s-section heading="Detected options">
+          <s-stack direction="block" gap="base">
+            <s-paragraph>
+              <s-text color="subdued">
+                Read from the products in Shopify. Shared options are chosen
+                once for the whole bundle, the rest are chosen per product.
+              </s-text>
+            </s-paragraph>
+
+            <s-stack direction="block" gap="small">
+              <s-heading>Shared across all products</s-heading>
+              {sharedOptions.length === 0 ? (
+                <s-text color="subdued">
+                  None detected. Each product only has its own options.
+                </s-text>
+              ) : (
+                sharedOptions.map((opt: any) => (
+                  <s-stack
+                    key={opt.name}
+                    direction="inline"
+                    gap="small-200"
+                    alignItems="center"
+                  >
+                    <s-text type="strong">{opt.name}:</s-text>
+                    {(Array.isArray(opt.values) ? opt.values : []).map(
+                      (value: string) => (
+                        <s-badge key={value}>{value}</s-badge>
+                      ),
+                    )}
+                  </s-stack>
+                ))
+              )}
+            </s-stack>
+
+            <s-divider />
+
+            <s-stack direction="block" gap="small">
+              <s-heading>Per product</s-heading>
+              {bundle.items.map((item: any) => {
+                const optionsForItem = perItemOptions[item.id] || [];
+
+                return (
+                  <s-stack key={item.id} direction="block" gap="small-200">
+                    <s-text type="strong">{itemName(item)}</s-text>
+                    {optionsForItem.length === 0 ? (
+                      <s-text color="subdued">
+                        No options of its own (only shared ones).
+                      </s-text>
+                    ) : (
+                      optionsForItem.map((opt: any) => (
+                        <s-stack
+                          key={opt.name}
+                          direction="inline"
+                          gap="small-200"
+                          alignItems="center"
+                        >
+                          <s-text>{opt.name}:</s-text>
+                          {(Array.isArray(opt.values) ? opt.values : []).map(
+                            (value: string) => (
+                              <s-badge key={value}>{value}</s-badge>
+                            ),
+                          )}
+                        </s-stack>
+                      ))
+                    )}
+                  </s-stack>
+                );
+              })}
+            </s-stack>
+          </s-stack>
+        </s-section>
       )}
 
+      {/* ASIDE: BUNDLE ID */}
+      <s-section slot="aside" heading="Bundle ID">
+        <s-stack direction="block" gap="base">
+          <s-box padding="small" background="subdued" borderRadius="base">
+            <code style={{ userSelect: "all", wordBreak: "break-all" }}>
+              {bundle.id}
+            </code>
+          </s-box>
+          <s-button icon="clipboard" onClick={copyBundleId}>
+            Copy Bundle ID
+          </s-button>
+          <s-text color="subdued">
+            Paste this into the Smart Bundle ID metafield
+            (custom.smart_bundle_id) on the product that sells this bundle.
+          </s-text>
+        </s-stack>
+      </s-section>
 
+      <s-section slot="aside" heading="Summary">
+        <s-stack direction="block" gap="small-200">
+          <s-text>
+            {bundle.items.length}{" "}
+            {bundle.items.length === 1 ? "product" : "products"}
+          </s-text>
+          <s-text>{sharedOptions.length} shared options</s-text>
+          <s-text color="subdued">
+            Updated {new Date(bundle.updatedAt).toLocaleDateString()}
+          </s-text>
+        </s-stack>
+      </s-section>
     </s-page>
   );
 }

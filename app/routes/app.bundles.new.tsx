@@ -3,8 +3,9 @@ import type {
   LoaderFunctionArgs,
   HeadersFunction,
 } from "react-router";
-import { Form, useActionData, useNavigate } from "react-router";
-import { useEffect } from "react";
+import { Form, useActionData, useNavigate, useNavigation } from "react-router";
+import { useEffect, useState } from "react";
+import { useAppBridge } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import prisma from "../db.server";
 import { boundary } from "@shopify/shopify-app-react-router/server";
@@ -44,57 +45,94 @@ export const action = async ({ request }: ActionFunctionArgs) => {
   return { success: true };
 };
 
+// "Bath & Basin Set" -> "bath-basin-set"
+function toHandle(value: string) {
+  return value
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
 export default function NewBundlePage() {
   const navigate = useNavigate();
+  const navigation = useNavigation();
   const actionData = useActionData() as any;
+  const shopify = useAppBridge();
+
+  const [title, setTitle] = useState("");
+  const [handle, setHandle] = useState("");
+  const [handleEdited, setHandleEdited] = useState(false);
+
+  const isSaving = navigation.state === "submitting";
 
   useEffect(() => {
     if (actionData?.success) {
+      shopify.toast.show("Bundle created");
       navigate("/app/bundles");
     }
-  }, [actionData?.success, navigate]);
+  }, [actionData?.success, navigate, shopify]);
 
   return (
-    <s-page heading="Create New Bundle">
-      <s-section>
-        <Form method="post">
+    <s-page heading="Create bundle" inlineSize="small">
+      <s-link slot="breadcrumb-actions" href="/app/bundles">
+        Bundles
+      </s-link>
+
+      {actionData?.error && (
+        <s-banner tone="critical" heading="Bundle not created">
+          {actionData.error}
+        </s-banner>
+      )}
+
+      <Form method="post">
+        <s-section heading="Bundle details">
           <s-stack direction="block" gap="base">
-            <div>
-              <label htmlFor="title">Title</label>
-              <br />
-              <input id="title" name="title" required style={{ width: "100%" }} />
-            </div>
+            <s-text-field
+              label="Title"
+              name="title"
+              required
+              value={title}
+              placeholder="e.g. Basin & Shower Set"
+              onInput={(e: any) => {
+                const next = e.currentTarget.value;
+                setTitle(next);
+                if (!handleEdited) setHandle(toHandle(next));
+              }}
+            />
 
-            <div>
-              <label htmlFor="handle">Handle</label>
-              <br />
-              <input
-                id="handle"
-                name="handle"
-                required
-                style={{ width: "100%" }}
-              />
-            </div>
+            <s-text-field
+              label="Handle"
+              name="handle"
+              required
+              value={handle}
+              details="A unique, lowercase name for this bundle. Filled in from the title."
+              onInput={(e: any) => {
+                setHandle(e.currentTarget.value);
+                setHandleEdited(true);
+              }}
+            />
 
-            <div>
-              <label htmlFor="description">Description</label>
-              <br />
-              <textarea
-                id="description"
-                name="description"
-                rows={4}
-                style={{ width: "100%" }}
-              />
-            </div>
+            <s-text-area
+              label="Description"
+              name="description"
+              rows={4}
+              details="Optional. For your own reference."
+            />
 
-            {actionData?.error && (
-              <p style={{ color: "red" }}>{actionData.error}</p>
-            )}
-
-            <button type="submit">Create bundle</button>
+            <s-stack direction="inline" gap="base" justifyContent="end">
+              <s-button href="/app/bundles">Cancel</s-button>
+              <s-button
+                variant="primary"
+                type="submit"
+                {...(isSaving ? { loading: true } : {})}
+              >
+                Create bundle
+              </s-button>
+            </s-stack>
           </s-stack>
-        </Form>
-      </s-section>
+        </s-section>
+      </Form>
     </s-page>
   );
 }
