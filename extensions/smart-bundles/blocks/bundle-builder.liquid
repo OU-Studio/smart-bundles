@@ -34,8 +34,14 @@
   data-cart-url="{{ routes.cart_url }}"
   data-cart-add-url="{{ routes.cart_add_url }}.js"
   data-root-url="{{ routes.root_url }}"
+  data-country="{{ localization.country.iso_code }}"
   {{ block.shopify_attributes }}
 >
+  {%- comment -%}
+    Lead time per finish, from the shop metafield custom.lead_time (JSON):
+    { "default": "2–3 week delivery", "finishes": { "Unlacquered Aged Brass": "1–2 week delivery" } }
+  {%- endcomment -%}
+  <script type="application/json" class="sb-lead-times">{{ shop.metafields.custom.lead_time.value | json }}</script>
   {%- if sb_bundle_id == blank and request.design_mode -%}
     <p class="sb-editor-hint">
       No Smart Bundle ID found. Set the product's
@@ -109,7 +115,10 @@
                   sharedOptions: state.sharedOptions,
                   perItemOptions: state.perItemOptions,
                   unresolvedCount: state.unresolvedCount || 0,
+                  readyToShip: data.readyToShip || {},
                 };
+                block._sbRegion = regionForCountry(block.dataset.country);
+                block._sbLeadTimes = readLeadTimes(block);
 
                 initSelections(
                   block,
@@ -487,7 +496,9 @@
     function sharedFieldHtml(opt, selected, pieceCount) {
       var attrs =
         'data-scope="shared" data-option-name="' + escapeHtml(opt.name) + '"';
-      var sel = selectHtml(opt, attrs, selected);
+      var sel = isFinishOption(opt.name)
+        ? finishDropdownHtml(opt, attrs, selected)
+        : selectHtml(opt, attrs, selected);
       return (
         '<div class="sb-field">' +
         '<label class="sb-field-label" for="' + sel.id + '">' +
@@ -505,6 +516,19 @@
       var dataAttrs =
         'data-scope="per-item" data-item-id="' + escapeHtml(String(item.id)) +
         '" data-option-name="' + escapeHtml(opt.name) + '"';
+
+      if (isFinishOption(opt.name)) {
+        var dd = finishDropdownHtml(opt, dataAttrs, selected);
+        return (
+          '<div class="sb-field">' +
+          '<label class="sb-field-label" for="' + dd.id + '">' +
+          '<span class="sb-field-name">' + escapeHtml(opt.name) + "</span>" +
+          '<span class="sb-field-note">' + escapeHtml(note) + "</span>" +
+          "</label>" +
+          dd.html +
+          "</div>"
+        );
+      }
 
       if ((opt.values || []).length <= 6) {
         return (
@@ -615,6 +639,7 @@
         '<span class="sb-add-bundle-label">' + escapeHtml(buttonLabel) + "</span>" +
         "</button>" +
         '<p class="sb-message" role="status" aria-live="polite"></p>' +
+        '<p class="sb-ship" hidden></p>' +
         (note ? '<p class="sb-note">' + escapeHtml(note) + "</p>" : "") +
         "</div>";
 
@@ -635,6 +660,259 @@
         });
       });
       block._sbSel = sel;
+    }
+
+    // ---------- finish dropdown: ready to ship / lead time ----------
+
+    var SB_REGION_COUNTRIES = {
+      UK: ["GB", "IM", "JE", "GG"],
+      EU: ["AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE",
+        "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"],
+      NA: ["US", "CA", "MX"],
+    };
+
+    function regionForCountry(code) {
+      code = String(code || "").toUpperCase();
+      for (var region in SB_REGION_COUNTRIES) {
+        if (SB_REGION_COUNTRIES[region].indexOf(code) >= 0) return region;
+      }
+      return null;
+    }
+
+    // Metafield values "UK", "EU", "North America" (and a few spellings of each).
+    function regionForMarketValue(value) {
+      var v = String(value || "").trim().toLowerCase().replace(/[^a-z]/g, "");
+      if (["uk", "unitedkingdom", "gb", "greatbritain"].indexOf(v) >= 0) return "UK";
+      if (["eu", "europe", "europeanunion"].indexOf(v) >= 0) return "EU";
+      if (["na", "northamerica", "us", "usa", "unitedstates"].indexOf(v) >= 0) return "NA";
+      return null;
+    }
+
+    function isFinishOption(name) {
+      return /finish/i.test(String(name || ""));
+    }
+
+    function readLeadTimes(block) {
+      var el = block.querySelector(".sb-lead-times");
+      if (!el) return null;
+      try {
+        var data = JSON.parse(el.textContent || "null");
+        return data && typeof data === "object" ? data : null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    // { "default": "...", "finishes": { "<finish>": "..." } }. A flat
+    // { "<finish>": "..." } object works too.
+    function leadTimeFor(block, finish) {
+      var data = block._sbLeadTimes;
+      if (!data) return "";
+      var map = data.finishes && typeof data.finishes === "object" ? data.finishes : data;
+      var want = String(finish || "").trim().toLowerCase();
+      for (var key in map) {
+        if (key !== "default" && key.trim().toLowerCase() === want && typeof map[key] === "string") {
+          return map[key];
+        }
+      }
+      return typeof data["default"] === "string" ? data["default"] : "";
+    }
+
+    function cloneSelections(sel) {
+      var copy = { shared: Object.assign({}, sel.shared), items: {} };
+      Object.keys(sel.items).forEach(function (id) {
+        copy.items[id] = Object.assign({}, sel.items[id]);
+      });
+      return copy;
+    }
+
+    // Ready to ship when every variant that would go in the basket is marked
+    // ready for the visitor's market (UK, EU or North America).
+    function isReadyToShip(block, sel) {
+      var state = block._sbState || {};
+      var region = block._sbRegion;
+      var ready = state.readyToShip || {};
+      var items = state.items || [];
+      if (!region || !items.length || state.unresolvedCount) return false;
+      return items.every(function (item) {
+        var id = findVariantIdForSelections(item.product, sel.shared, sel.items[item.id] || {});
+        if (!id) return false;
+        var markets = ready[String(id)] || [];
+        return markets.some(function (m) {
+          return regionForMarketValue(m) === region;
+        });
+      });
+    }
+
+    function finishStatus(block, scope, itemId, name, value) {
+      var sel = cloneSelections(block._sbSel);
+      if (scope === "shared") sel.shared[name] = value;
+      else {
+        sel.items[itemId] = sel.items[itemId] || {};
+        sel.items[itemId][name] = value;
+      }
+      var ready = isReadyToShip(block, sel);
+      return { ready: ready, label: ready ? "Ready to ship" : leadTimeFor(block, value) };
+    }
+
+    function statusTagHtml(status) {
+      if (!status.label) return "";
+      return (
+        '<span class="sb-dd-tag' + (status.ready ? " sb-dd-tag--ready" : "") + '">' +
+        escapeHtml(status.label) + "</span>"
+      );
+    }
+
+    function finishDropdownHtml(opt, attrs, selected) {
+      sbFieldCounter += 1;
+      var id = "sb-field-" + sbFieldCounter;
+      return {
+        id: id,
+        html:
+          '<div class="sb-dd" ' + attrs + ">" +
+          '<button type="button" class="sb-dd-btn" id="' + id + '" aria-haspopup="listbox" aria-expanded="false" aria-controls="' + id + '-list">' +
+          '<span class="sb-dd-value">' + escapeHtml(selected || "") + "</span>" +
+          '<span class="sb-dd-status"></span>' +
+          CHEVRON_SVG +
+          "</button>" +
+          '<ul class="sb-dd-list" id="' + id + '-list" role="listbox" tabindex="-1" hidden></ul>' +
+          "</div>",
+      };
+    }
+
+    function optionValuesFor(block, scope, itemId, name) {
+      var state = block._sbState || {};
+      var list = scope === "shared" ? state.sharedOptions || [] : (state.perItemOptions || {})[itemId] || [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].name === name) return list[i].values || [];
+      }
+      return [];
+    }
+
+    function currentValue(block, scope, itemId, name) {
+      var sel = block._sbSel;
+      return scope === "shared" ? sel.shared[name] : (sel.items[itemId] || {})[name];
+    }
+
+    function openDropdown(block, dd) {
+      closeDropdowns(block, dd);
+      var d = dd.dataset;
+      var current = currentValue(block, d.scope, d.itemId, d.optionName);
+      var entries = optionValuesFor(block, d.scope, d.itemId, d.optionName).map(function (value, i) {
+        return { value: value, i: i, status: finishStatus(block, d.scope, d.itemId, d.optionName, value) };
+      });
+      // Ready-to-ship finishes first, otherwise keep the product's order.
+      entries.sort(function (a, b) {
+        return (b.status.ready ? 1 : 0) - (a.status.ready ? 1 : 0) || a.i - b.i;
+      });
+      var list = dd.querySelector(".sb-dd-list");
+      list.innerHTML = entries
+        .map(function (e) {
+          var on = e.value === current;
+          return (
+            '<li class="sb-dd-opt" role="option" tabindex="-1" data-value="' + escapeHtml(e.value) +
+            '" aria-selected="' + (on ? "true" : "false") + '">' +
+            '<span class="sb-dd-opt-value">' + escapeHtml(e.value) + "</span>" +
+            statusTagHtml(e.status) +
+            "</li>"
+          );
+        })
+        .join("");
+      list.hidden = false;
+      dd.classList.add("sb-dd--open");
+      dd.querySelector(".sb-dd-btn").setAttribute("aria-expanded", "true");
+      var focusEl = list.querySelector('[aria-selected="true"]') || list.querySelector(".sb-dd-opt");
+      if (focusEl) {
+        focusEl.focus();
+        if (focusEl.scrollIntoView) focusEl.scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    function closeDropdowns(block, except) {
+      block.querySelectorAll(".sb-dd--open").forEach(function (dd) {
+        if (dd === except) return;
+        dd.classList.remove("sb-dd--open");
+        dd.querySelector(".sb-dd-list").hidden = true;
+        dd.querySelector(".sb-dd-btn").setAttribute("aria-expanded", "false");
+      });
+    }
+
+    function chooseDropdownValue(block, outputEl, dd, value) {
+      var d = dd.dataset;
+      setSelection(block, d.scope, d.itemId, d.optionName, value);
+      dd.querySelector(".sb-dd-value").textContent = value;
+      closeDropdowns(block);
+      dd.querySelector(".sb-dd-btn").focus();
+      showMessage(outputEl, "");
+      updateBundlePrices(block, outputEl);
+    }
+
+    function wireDropdowns(block, outputEl) {
+      outputEl.addEventListener("click", function (e) {
+        var btn = e.target.closest(".sb-dd-btn");
+        if (btn) {
+          var dd = btn.closest(".sb-dd");
+          if (dd.classList.contains("sb-dd--open")) closeDropdowns(block);
+          else openDropdown(block, dd);
+          return;
+        }
+        var opt = e.target.closest(".sb-dd-opt");
+        if (opt) chooseDropdownValue(block, outputEl, opt.closest(".sb-dd"), opt.dataset.value);
+      });
+
+      outputEl.addEventListener("keydown", function (e) {
+        var dd = e.target.closest && e.target.closest(".sb-dd");
+        if (!dd) return;
+        var open = dd.classList.contains("sb-dd--open");
+        if (e.target.classList.contains("sb-dd-btn")) {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+            e.preventDefault();
+            openDropdown(block, dd);
+          }
+          return;
+        }
+        var opts = Array.prototype.slice.call(dd.querySelectorAll(".sb-dd-opt"));
+        var i = opts.indexOf(e.target);
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          var next = opts[Math.max(0, Math.min(opts.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))];
+          if (next) next.focus();
+        } else if (e.key === "Home" || e.key === "End") {
+          e.preventDefault();
+          var edge = e.key === "Home" ? opts[0] : opts[opts.length - 1];
+          if (edge) edge.focus();
+        } else if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          if (i >= 0) chooseDropdownValue(block, outputEl, dd, opts[i].dataset.value);
+        } else if (e.key === "Escape") {
+          e.preventDefault();
+          closeDropdowns(block);
+          dd.querySelector(".sb-dd-btn").focus();
+        } else if (e.key === "Tab") {
+          closeDropdowns(block);
+        }
+      });
+
+      document.addEventListener("click", function (e) {
+        if (!block.contains(e.target) || !e.target.closest(".sb-dd")) closeDropdowns(block);
+      });
+    }
+
+    // Closed dropdowns and the line under the button follow the current choice.
+    function updateFinishStatus(block, outputEl) {
+      var notReady = null;
+      outputEl.querySelectorAll(".sb-dd").forEach(function (dd) {
+        var d = dd.dataset;
+        var value = currentValue(block, d.scope, d.itemId, d.optionName);
+        var status = finishStatus(block, d.scope, d.itemId, d.optionName, value);
+        dd.querySelector(".sb-dd-status").innerHTML = statusTagHtml(status);
+        if (!status.ready && status.label && !notReady) notReady = status;
+      });
+      var ship = outputEl.querySelector(".sb-ship");
+      if (ship) {
+        ship.textContent = notReady ? "Made to order in this finish. " + notReady.label.replace(/\.?$/, ".") : "";
+        ship.hidden = !notReady;
+      }
     }
 
     // ---------- main image ----------
@@ -674,6 +952,7 @@
     // ---------- events ----------
 
     function wireBundleEvents(block, outputEl) {
+      wireDropdowns(block, outputEl);
       var addBtn = outputEl.querySelector(".sb-add-bundle");
       if (addBtn) {
         addBtn.addEventListener("click", function () {
@@ -862,6 +1141,7 @@
       var labelEl = outputEl.querySelector(".sb-total-label");
       if (labelEl) labelEl.textContent = qty > 1 ? qty + " sets" : "Total";
       if (totalEl) totalEl.textContent = complete ? formatMoney(subtotal * qty) : "–";
+      updateFinishStatus(block, outputEl);
     }
 
     function getSelectedSharedOptions(rootEl) {
@@ -1585,6 +1865,137 @@
 
     .smart-bundle-block .sb-piece-thumb {
       grid-row: span 2;
+    }
+  }
+  /* Finish dropdown with ready-to-ship / lead time */
+
+  .smart-bundle-block .sb-dd {
+    position: relative;
+  }
+
+  .smart-bundle-block .sb-dd-btn {
+    display: flex;
+    align-items: center;
+    gap: 1.2rem;
+    width: 100%;
+    min-height: 5.4rem;
+    margin: 0;
+    padding: 0 4.8rem 0 1.8rem;
+    position: relative;
+    font-family: var(--sb-sans);
+    font-size: 1.6rem;
+    color: var(--sb-ink);
+    text-align: left;
+    background: transparent;
+    border: 1px solid rgba(46, 41, 36, 0.35);
+    border-radius: 0;
+    cursor: pointer;
+  }
+
+  .smart-bundle-block .sb-dd--open .sb-dd-btn {
+    border-color: var(--sb-ink);
+  }
+
+  .smart-bundle-block .sb-dd--open .sb-chevron {
+    transform: rotate(180deg);
+  }
+
+  .smart-bundle-block .sb-dd-btn:focus-visible,
+  .smart-bundle-block .sb-dd-opt:focus-visible {
+    outline: 2px solid var(--sb-ink);
+    outline-offset: -2px;
+  }
+
+  .smart-bundle-block .sb-dd-value,
+  .smart-bundle-block .sb-dd-opt-value {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .smart-bundle-block .sb-dd-tag {
+    font-size: 1.3rem;
+    color: var(--sb-muted);
+    white-space: nowrap;
+  }
+
+  .smart-bundle-block .sb-dd-tag--ready {
+    color: #4F6B4A;
+  }
+
+  .smart-bundle-block .sb-dd-tag--ready::before {
+    content: "";
+    display: inline-block;
+    width: 0.6rem;
+    height: 0.6rem;
+    margin-right: 0.6rem;
+    border-radius: 50%;
+    background: currentColor;
+    vertical-align: 0.15rem;
+  }
+
+  .smart-bundle-block .sb-dd-list {
+    position: absolute;
+    z-index: 20;
+    left: 0;
+    right: 0;
+    top: 100%;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 36rem;
+    overflow-y: auto;
+    background: var(--sb-page);
+    border: 1px solid var(--sb-ink);
+    border-top: 0;
+  }
+
+  .smart-bundle-block .sb-dd-list[hidden] {
+    display: none;
+  }
+
+  .smart-bundle-block .sb-dd-opt {
+    display: flex;
+    align-items: center;
+    gap: 1.2rem;
+    padding: 1.3rem 1.8rem;
+    font-size: 1.6rem;
+    cursor: pointer;
+    border-top: 1px solid var(--sb-rule);
+  }
+
+  .smart-bundle-block .sb-dd-opt:first-child {
+    border-top: 0;
+  }
+
+  .smart-bundle-block .sb-dd-opt:hover,
+  .smart-bundle-block .sb-dd-opt[aria-selected="true"] {
+    background: rgba(46, 41, 36, 0.06);
+  }
+
+  .smart-bundle-block .sb-ship {
+    margin: 0;
+    font-size: 1.35rem;
+    line-height: 1.5;
+    color: var(--sb-muted);
+  }
+
+  .smart-bundle-block .sb-ship[hidden] {
+    display: none;
+  }
+
+  @container (max-width: 460px) {
+    .smart-bundle-block .sb-dd-btn,
+    .smart-bundle-block .sb-dd-opt {
+      flex-wrap: wrap;
+      row-gap: 0.2rem;
+    }
+    .smart-bundle-block .sb-dd-value,
+    .smart-bundle-block .sb-dd-opt-value {
+      flex-basis: 100%;
+    }
+    .smart-bundle-block .sb-dd-btn {
+      padding-top: 1rem;
+      padding-bottom: 1rem;
     }
   }
 </style>
