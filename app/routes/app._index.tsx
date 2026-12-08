@@ -1,247 +1,138 @@
-import { useEffect } from "react";
-import type {
-  ActionFunctionArgs,
-  HeadersFunction,
-  LoaderFunctionArgs,
-} from "react-router";
-import { useFetcher } from "react-router";
-import { useAppBridge } from "@shopify/app-bridge-react";
+import type { HeadersFunction, LoaderFunctionArgs } from "react-router";
+import { useLoaderData } from "react-router";
 import { authenticate } from "../shopify.server";
+import prisma from "../db.server";
 import { boundary } from "@shopify/shopify-app-react-router/server";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  await authenticate.admin(request);
+  const { session } = await authenticate.admin(request);
 
-  return null;
-};
+  const shopDomain =
+    (session as any).shop ||
+    (session as any).shopDomain ||
+    (session as any).destination ||
+    "";
 
-export const action = async ({ request }: ActionFunctionArgs) => {
-  const { admin } = await authenticate.admin(request);
-  const color = ["Red", "Orange", "Yellow", "Green"][
-    Math.floor(Math.random() * 4)
-  ];
-  const response = await admin.graphql(
-    `#graphql
-      mutation populateProduct($product: ProductCreateInput!) {
-        productCreate(product: $product) {
-          product {
-            id
-            title
-            handle
-            status
-            variants(first: 10) {
-              edges {
-                node {
-                  id
-                  price
-                  barcode
-                  createdAt
-                }
-              }
-            }
-          }
-        }
-      }`,
-    {
-      variables: {
-        product: {
-          title: `${color} Snowboard`,
-        },
-      },
-    },
-  );
-  const responseJson = await response.json();
+  const [bundleCount, recentBundles] = await Promise.all([
+    prisma.bundle.count({ where: { shopDomain } }),
+    prisma.bundle.findMany({
+      where: { shopDomain },
+      orderBy: { updatedAt: "desc" },
+      take: 5,
+      include: { items: true },
+    }),
+  ]);
 
-  const product = responseJson.data!.productCreate!.product!;
-  const variantId = product.variants.edges[0]!.node!.id!;
-
-  const variantResponse = await admin.graphql(
-    `#graphql
-    mutation shopifyReactRouterTemplateUpdateVariant($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
-      productVariantsBulkUpdate(productId: $productId, variants: $variants) {
-        productVariants {
-          id
-          price
-          barcode
-          createdAt
-        }
-      }
-    }`,
-    {
-      variables: {
-        productId: product.id,
-        variants: [{ id: variantId, price: "100.00" }],
-      },
-    },
-  );
-
-  const variantResponseJson = await variantResponse.json();
-
-  return {
-    product: responseJson!.data!.productCreate!.product,
-    variant:
-      variantResponseJson!.data!.productVariantsBulkUpdate!.productVariants,
-  };
+  return { bundleCount, recentBundles };
 };
 
 export default function Index() {
-  const fetcher = useFetcher<typeof action>();
-
-  const shopify = useAppBridge();
-  const isLoading =
-    ["loading", "submitting"].includes(fetcher.state) &&
-    fetcher.formMethod === "POST";
-
-  useEffect(() => {
-    if (fetcher.data?.product?.id) {
-      shopify.toast.show("Product created");
-    }
-  }, [fetcher.data?.product?.id, shopify]);
-
-  const generateProduct = () => fetcher.submit({}, { method: "POST" });
+  const { bundleCount, recentBundles } = useLoaderData() as {
+    bundleCount: number;
+    recentBundles: Array<any>;
+  };
 
   return (
-    <s-page heading="Shopify app template">
-      <s-button slot="primary-action" onClick={generateProduct}>
-        Generate a product
+    <s-page heading="Smart Bundles">
+      <s-button slot="primary-action" variant="primary" href="/app/bundles/new">
+        Create bundle
       </s-button>
 
-      <s-section heading="Congrats on creating a new Shopify app 🎉">
-        <s-paragraph>
-          This embedded app template uses{" "}
-          <s-link
-            href="https://shopify.dev/docs/apps/tools/app-bridge"
-            target="_blank"
-          >
-            App Bridge
-          </s-link>{" "}
-          interface examples like an{" "}
-          <s-link href="/app/additional">additional page in the app nav</s-link>
-          , as well as an{" "}
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql"
-            target="_blank"
-          >
-            Admin GraphQL
-          </s-link>{" "}
-          mutation demo, to provide a starting point for app development.
-        </s-paragraph>
-      </s-section>
-      <s-section heading="Get started with products">
-        <s-paragraph>
-          Generate a product with GraphQL and get the JSON output for that
-          product. Learn more about the{" "}
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql/latest/mutations/productCreate"
-            target="_blank"
-          >
-            productCreate
-          </s-link>{" "}
-          mutation in our API references.
-        </s-paragraph>
-        <s-stack direction="inline" gap="base">
-          <s-button
-            onClick={generateProduct}
-            {...(isLoading ? { loading: true } : {})}
-          >
-            Generate a product
-          </s-button>
-          {fetcher.data?.product && (
-            <s-button
-              onClick={() => {
-                shopify.intents.invoke?.("edit:shopify/Product", {
-                  value: fetcher.data?.product?.id,
-                });
-              }}
-              target="_blank"
-              variant="tertiary"
-            >
-              Edit product
+      {/* RECENT BUNDLES */}
+      <s-section heading="Recently updated bundles">
+        {recentBundles.length === 0 ? (
+          <s-stack direction="block" gap="base" alignItems="center" padding="large">
+            <s-icon type="product-list" />
+            <s-heading>Create your first bundle</s-heading>
+            <s-paragraph>
+              A bundle groups existing products so customers can buy them
+              together from one product page.
+            </s-paragraph>
+            <s-button variant="primary" href="/app/bundles/new">
+              Create bundle
             </s-button>
-          )}
-        </s-stack>
-        {fetcher.data?.product && (
-          <s-section heading="productCreate mutation">
-            <s-stack direction="block" gap="base">
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>{JSON.stringify(fetcher.data.product, null, 2)}</code>
-                </pre>
-              </s-box>
+          </s-stack>
+        ) : (
+          <s-stack direction="block" gap="base">
+            <s-table variant="list">
+              <s-table-header-row>
+                <s-table-header listSlot="primary">Bundle</s-table-header>
+                <s-table-header listSlot="secondary">Products</s-table-header>
+              </s-table-header-row>
+              <s-table-body>
+                {recentBundles.map((bundle) => (
+                  <s-table-row
+                    key={bundle.id}
+                    clickDelegate={`recent-bundle-${bundle.id}`}
+                  >
+                    <s-table-cell>
+                      <s-link
+                        id={`recent-bundle-${bundle.id}`}
+                        href={`/app/bundles/${bundle.id}`}
+                      >
+                        {bundle.title || "(Untitled bundle)"}
+                      </s-link>
+                    </s-table-cell>
+                    <s-table-cell>
+                      {bundle.items.length}{" "}
+                      {bundle.items.length === 1 ? "product" : "products"}
+                    </s-table-cell>
+                  </s-table-row>
+                ))}
+              </s-table-body>
+            </s-table>
 
-              <s-heading>productVariantsBulkUpdate mutation</s-heading>
-              <s-box
-                padding="base"
-                borderWidth="base"
-                borderRadius="base"
-                background="subdued"
-              >
-                <pre style={{ margin: 0 }}>
-                  <code>{JSON.stringify(fetcher.data.variant, null, 2)}</code>
-                </pre>
-              </s-box>
-            </s-stack>
-          </s-section>
+            <s-link href="/app/bundles">
+              View all {bundleCount} {bundleCount === 1 ? "bundle" : "bundles"}
+            </s-link>
+          </s-stack>
         )}
       </s-section>
 
-      <s-section slot="aside" heading="App template specs">
-        <s-paragraph>
-          <s-text>Framework: </s-text>
-          <s-link href="https://reactrouter.com/" target="_blank">
-            React Router
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Interface: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/api/app-home/using-polaris-components"
-            target="_blank"
-          >
-            Polaris web components
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>API: </s-text>
-          <s-link
-            href="https://shopify.dev/docs/api/admin-graphql"
-            target="_blank"
-          >
-            GraphQL
-          </s-link>
-        </s-paragraph>
-        <s-paragraph>
-          <s-text>Database: </s-text>
-          <s-link href="https://www.prisma.io/" target="_blank">
-            Prisma
-          </s-link>
-        </s-paragraph>
-      </s-section>
-
-      <s-section slot="aside" heading="Next steps">
-        <s-unordered-list>
+      {/* HOW TO */}
+      <s-section heading="Show a bundle on a product page">
+        <s-ordered-list>
           <s-list-item>
-            Build an{" "}
-            <s-link
-              href="https://shopify.dev/docs/apps/getting-started/build-app-example"
-              target="_blank"
-            >
-              example app
-            </s-link>
+            <s-link href="/app/bundles/new">Create a bundle</s-link> and give it
+            a title and handle.
           </s-list-item>
           <s-list-item>
-            Explore Shopify&apos;s API with{" "}
-            <s-link
-              href="https://shopify.dev/docs/apps/tools/graphiql-admin-api"
-              target="_blank"
-            >
-              GraphiQL
-            </s-link>
+            Add the products that make up the bundle. Their options are
+            detected automatically, so shared options (like a finish) are
+            chosen once and the rest per product.
+          </s-list-item>
+          <s-list-item>
+            Copy the bundle&apos;s <s-text type="strong">Bundle ID</s-text>.
+          </s-list-item>
+          <s-list-item>
+            In Shopify, open the product that sells the bundle and paste the
+            Bundle ID into its <s-text type="strong">Smart Bundle ID</s-text>{" "}
+            metafield (<s-text type="strong">custom.smart_bundle_id</s-text>).
+          </s-list-item>
+          <s-list-item>
+            Make sure the product uses a template with the{" "}
+            <s-text type="strong">Smart Bundle builder</s-text> app block.
+          </s-list-item>
+        </s-ordered-list>
+      </s-section>
+
+      {/* ASIDE */}
+      <s-section slot="aside" heading="Overview">
+        <s-stack direction="block" gap="small-200">
+          <s-text color="subdued">Bundles</s-text>
+          <s-heading>{bundleCount}</s-heading>
+        </s-stack>
+      </s-section>
+
+      <s-section slot="aside" heading="Tips">
+        <s-unordered-list>
+          <s-list-item>
+            Give products a display label to show a friendlier name in the
+            bundle, for example &quot;Basin Mixer Tap&quot;.
+          </s-list-item>
+          <s-list-item>
+            Deleting a bundle doesn&apos;t delete any products. It only removes
+            the bundle from the app.
           </s-list-item>
         </s-unordered-list>
       </s-section>
