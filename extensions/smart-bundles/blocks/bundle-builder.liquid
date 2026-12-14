@@ -29,6 +29,7 @@
   data-redirect-to-cart="{{ block.settings.redirect_to_cart }}"
   data-button-label="{{ block.settings.button_label | default: 'Add set to basket' | escape }}"
   data-note="{{ block.settings.note | escape }}"
+  data-price-note="{{ block.settings.price_note | escape }}"
   data-product-title="{% if product %}{{ product.title | escape }}{% endif %}"
   data-product-description="{% if product %}{{ product.description | strip_html | strip_newlines | truncatewords: 40 | escape }}{% endif %}"
   data-cart-url="{{ routes.cart_url }}"
@@ -590,6 +591,7 @@
       var showTitle = block.dataset.showTitle !== "false";
       var buttonLabel = block.dataset.buttonLabel || "Add set to basket";
       var note = block.dataset.note || "";
+      var priceNote = block.dataset.priceNote || "";
       var html = '<div class="sb-bundle">';
 
       if (showTitle && (title || description)) {
@@ -630,9 +632,12 @@
         '<input type="number" class="sb-bundle-qty-input" value="1" min="1" step="1" inputmode="numeric" aria-label="Number of sets">' +
         '<button type="button" class="sb-qty-btn sb-qty-plus" aria-label="One more set">+</button>' +
         "</div>" +
+        '<div class="sb-total-wrap">' +
         '<div class="sb-total">' +
         '<span class="sb-total-label">Total</span>' +
         '<span class="sb-bundle-total-price">–</span>' +
+        "</div>" +
+        (priceNote ? '<p class="sb-price-note">' + escapeHtml(priceNote) + "</p>" : "") +
         "</div>" +
         "</div>" +
         '<button type="button" class="sb-add-bundle">' +
@@ -1751,6 +1756,21 @@
     gap: 1.2rem;
   }
 
+  .smart-bundle-block .sb-total-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.8rem;
+    margin-left: auto;
+  }
+
+  .smart-bundle-block .sb-price-note {
+    margin: 0;
+    font-size: 1.4rem;
+    color: var(--sb-muted);
+    text-align: right;
+  }
+
   .smart-bundle-block .sb-total-label {
     font-size: 1.4rem;
     color: var(--sb-muted);
@@ -2042,6 +2062,13 @@
       "id": "note",
       "label": "Note under the button",
       "default": "Each piece arrives as its own line in your basket, grouped as one set."
+    },
+    {
+      "type": "text",
+      "id": "price_note",
+      "label": "Line under the total",
+      "info": "Leave empty to hide it.",
+      "default": "Excluding taxes and shipping"
     },
     {
       "type": "checkbox",
