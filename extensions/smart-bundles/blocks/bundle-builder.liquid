@@ -108,7 +108,7 @@
               return (a.sortOrder || 0) - (b.sortOrder || 0);
             });
 
-            buildClientBundleState(items, data.hiddenValues)
+            buildClientBundleState(items, data.hiddenValues, data.hiddenVariants)
               .then(function (state) {
                 block._sbState = {
                   bundleData: data,
@@ -285,7 +285,7 @@
           var val = variant.options[idx];
           if (val == null) return;
           var key = String(val).trim();
-          if (!key) return;
+          if (!key || key === "Dial Wheel") return;
           valuesMap[key] = true;
         });
 
@@ -341,7 +341,32 @@
     }
 
     // Fetch products + compute shared/per-item options
-    function buildClientBundleState(items, hiddenValues) {
+    // Same rule as the theme's product pages (layout/theme.liquid): variants
+    // whose options mention copper or protection, or whose variant metafield
+    // custom.hidden is set, are not offered.
+    var SB_BLOCKED_TERMS = ["copper", "protection"];
+
+    function removeSiteHiddenVariants(productJson, hiddenVariantIds) {
+      if (!productJson || !Array.isArray(productJson.variants)) return productJson;
+      var hidden = {};
+      (hiddenVariantIds || []).forEach(function (id) {
+        hidden[String(id)] = true;
+      });
+      var visible = productJson.variants.filter(function (variant) {
+        if (hidden[String(variant.id)]) return false;
+        return !(variant.options || []).some(function (opt) {
+          var val = String(opt || "").toLowerCase();
+          return SB_BLOCKED_TERMS.some(function (term) {
+            return val.indexOf(term) >= 0;
+          });
+        });
+      });
+      // Never leave a piece with nothing to buy.
+      if (!visible.length) return productJson;
+      return Object.assign({}, productJson, { variants: visible });
+    }
+
+    function buildClientBundleState(items, hiddenValues, hiddenVariants) {
       var resolvable = (items || []).filter(function (item) {
         return !!productIdToHandle(item.productId);
       });
@@ -367,7 +392,11 @@
                 productJson.variants[0].price,
               variant0: productJson && productJson.variants && productJson.variants[0],
             });
-            return { item: item, handle: handle, product: productJson };
+            return {
+              item: item,
+              handle: handle,
+              product: removeSiteHiddenVariants(productJson, hiddenVariants),
+            };
           })
           .catch(function (err) {
             console.error("[Smart Bundles] Error fetching product JSON for", handle, err);
