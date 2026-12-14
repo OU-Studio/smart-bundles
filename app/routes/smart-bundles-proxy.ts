@@ -5,15 +5,21 @@ import { authenticate } from "../shopify.server";
 const READY_NAMESPACE = "custom";
 const READY_KEY = "ready_to_ship_market";
 
-// Reads each piece's variant metafield custom.ready_to_ship_market, which the
-// storefront /products/<handle>.js JSON doesn't include. Returns
-// { "<variant id>": ["UK", ...] }. Any failure returns {} so the bundle still
-// loads (the block then shows lead times instead of "Ready to ship").
-async function loadReadyToShip(
+type VariantFlags = {
+  // Variant id -> markets it's ready to ship to (custom.ready_to_ship_market).
+  readyToShip: Record<string, string[]>;
+  // Variant ids with custom.hidden set, which the site's product pages hide.
+  hiddenVariants: string[];
+};
+
+// Reads each piece's variant metafields custom.ready_to_ship_market and
+// custom.hidden, which the storefront /products/<handle>.js JSON doesn't
+// include. Any failure returns empty flags so the bundle still loads.
+async function loadVariantFlags(
   request: Request,
   handles: string[],
-): Promise<Record<string, string[]>> {
-  const result: Record<string, string[]> = {};
+): Promise<VariantFlags> {
+  const result: VariantFlags = { readyToShip: {}, hiddenVariants: [] };
   const clean = handles.filter((h) => /^[a-z0-9][a-z0-9-]*$/i.test(h));
   if (!clean.length) return result;
 
@@ -39,6 +45,9 @@ async function loadReadyToShip(
                 metafield(namespace: "${READY_NAMESPACE}", key: "${READY_KEY}") {
                   value
                 }
+                hidden: metafield(namespace: "custom", key: "hidden") {
+                  value
+                }
               }
             }
           }
@@ -54,14 +63,24 @@ async function loadReadyToShip(
     const json = await response.json();
     for (const product of json?.data?.products?.nodes ?? []) {
       for (const variant of product?.variants?.nodes ?? []) {
+        const id = String(variant.legacyResourceId);
         const markets = parseMarkets(variant?.metafield?.value);
-        if (markets.length) result[String(variant.legacyResourceId)] = markets;
+        if (markets.length) result.readyToShip[id] = markets;
+        if (isSet(variant?.hidden?.value)) result.hiddenVariants.push(id);
       }
     }
   } catch (err) {
     console.error("Proxy: ready-to-ship lookup failed", err);
   }
   return result;
+}
+
+// Matches the theme, which hides a variant when custom.hidden has any value
+// other than false/empty.
+function isSet(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const v = value.trim().toLowerCase();
+  return v !== "" && v !== "false" && v !== "0" && v !== "null";
 }
 
 // The metafield may be single line text ("UK") or a list (["UK","EU"]).
@@ -115,7 +134,7 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
       );
     }
 
-    const readyToShip = await loadReadyToShip(
+    const { readyToShip, hiddenVariants } = await loadVariantFlags(
       request,
       bundle.items.map((item) => String(item.productId || "")),
     );
@@ -137,6 +156,8 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
         // Variant id -> markets it's ready to ship to, from the variant
         // metafield custom.ready_to_ship_market.
         readyToShip,
+        // Variant ids with custom.hidden set; the block leaves these out.
+        hiddenVariants,
       }),
       {
         status: 200,
